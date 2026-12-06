@@ -200,6 +200,9 @@ struct Memory {
     aliases: HashMap<String, String>,
     handed: HashSet<String>,
     avatars: Arc<Mutex<HashMap<String, Avatar>>>,
+    /// Edits, deletions, reactions and receipts the last session had queued but not carried
+    /// out: the next one does them first.
+    carried: Vec<Command>,
 }
 
 async fn run(
@@ -220,6 +223,7 @@ async fn run(
         aliases: seed.aliases,
         handed: seed.hidden,
         avatars: Arc::new(Mutex::new(seed.avatars)),
+        carried: Vec::new(),
     };
     loop {
         match connect(
@@ -349,15 +353,21 @@ async fn connect(
         fetches: Semaphore::new(3),
         avatars: avatar_tx,
         typing: typing_tx,
+        sending: Mutex::new(None),
     });
     let (work_tx, work) = mpsc::unbounded_channel();
+    for command in std::mem::take(&mut memory.carried) {
+        let _ = work_tx.send(command);
+    }
+    // Shared, so what the worker hadn't got to can be taken back when the session ends.
+    let work = Arc::new(tokio::sync::Mutex::new(work));
     let tasks = [
         tokio::spawn(carry_out(
             client.clone(),
             handle.clone(),
             store.clone(),
             shared.clone(),
-            work,
+            work.clone(),
         )),
         tokio::spawn(avatars(
             client.clone(),
@@ -414,9 +424,37 @@ async fn connect(
             }),
         }
     };
-    for task in tasks {
+    for task in &tasks {
         task.abort();
     }
+    // Once the worker has stopped, what it hadn't finished is settled: a send in flight or
+    // still queued is marked failed, so it can be sent again; anything else waits for the
+    // next session, unless the account is gone.
+    let [worker, ..] = tasks;
+    let _ = worker.await;
+    let mut failed = Vec::new();
+    if let Some((chat, id)) = shared.sending.lock().ok().and_then(|mut s| s.take()) {
+        failed.push(Update::Status {
+            chat,
+            ids: vec![id],
+            status: Status::Failed,
+        });
+    }
+    {
+        let mut work = work.lock().await;
+        while let Ok(command) = work.try_recv() {
+            match command {
+                Command::Send { chat, message, .. } => failed.push(Update::Status {
+                    chat,
+                    ids: vec![message.id],
+                    status: Status::Failed,
+                }),
+                command if !matches!(end, End::LoggedOut) => memory.carried.push(command),
+                _ => {}
+            }
+        }
+    }
+    emit(handle, store, failed);
     memory.aliases = std::mem::take(&mut session.aliases);
     memory.handed = std::mem::take(&mut session.handed);
     if !matches!(end, End::Stopped) {
@@ -442,6 +480,8 @@ struct Shared {
     fetches: Semaphore,
     avatars: UnboundedSender<Want>,
     typing: UnboundedSender<Typed>,
+    /// The send the worker is carrying out: `(chat, local id)`.
+    sending: Mutex<Option<(String, String)>>,
 }
 
 /// A chat whose profile picture should be checked; `changed` when WhatsApp said it is new.
@@ -485,27 +525,17 @@ async fn carry_out(
     handle: AppHandle<State>,
     store: Store,
     shared: Arc<Shared>,
-    mut work: UnboundedReceiver<Command>,
+    work: Arc<tokio::sync::Mutex<UnboundedReceiver<Command>>>,
 ) {
-    while let Some(command) = work.recv().await {
+    // The queue stays locked while a command is carried out; only the session, once this
+    // task has stopped, takes it.
+    while let Some(command) = work.lock().await.recv().await {
         match command {
-            Command::Send {
-                chat,
-                message,
-                again,
-            } => {
-                store.append(vec![if again {
-                    Update::Status {
-                        chat: chat.clone(),
-                        ids: vec![message.id.clone()],
-                        status: Status::Pending,
-                    }
-                } else {
-                    Update::Message {
-                        chat: chat.clone(),
-                        message: message.clone(),
-                    }
-                }]);
+            Command::Send { chat, message, .. } => {
+                // Already in the log as pending: the session put it there when it was queued.
+                if let Ok(mut sending) = shared.sending.lock() {
+                    *sending = Some((chat.clone(), message.id.clone()));
+                }
                 let _ = shared.typing.send(Typed::Sent);
                 let limit = if message.media.is_some() {
                     FILE_TIMEOUT
@@ -520,7 +550,8 @@ async fn carry_out(
                 let mut updates = Vec::new();
                 let cleanup = match sent {
                     Some((id, media)) => {
-                        let replaced = media.is_some();
+                        // Only once the message points at a kept copy, not the original.
+                        let replaced = media.as_ref().is_some_and(|m| m.file != source);
                         if let Some(media) = media {
                             updates.push(Update::Media {
                                 chat: chat.clone(),
@@ -545,6 +576,9 @@ async fn carry_out(
                         None
                     }
                 };
+                if let Ok(mut sending) = shared.sending.lock() {
+                    *sending = None;
+                }
                 emit(&handle, &store, updates);
                 if let Some(source) = cleanup {
                     remove_pasted(&shared.folders.media, Path::new(&source));
@@ -816,8 +850,12 @@ async fn attach(
         return None;
     }
     // A copy stays in the media folder, so the message still opens if the original moves.
+    // If the copy can't be written, the message keeps pointing at the original.
     let kept = format!("{}.{}", files::safe(&message.id), out.ext);
-    let _ = tokio::fs::write(shared.folders.media.join(&kept), &out.bytes).await;
+    let kept = match tokio::fs::write(shared.folders.media.join(&kept), &out.bytes).await {
+        Ok(()) => Some(kept),
+        Err(_) => media.file.clone(),
+    };
 
     let kind_of = match kind {
         Kind::Photo => MediaType::Image,
@@ -841,7 +879,7 @@ async fn attach(
         secs: media.secs,
         name: media.name.clone(),
         thumb: out.thumb.as_deref().map(to_base64),
-        file: Some(kept),
+        file: kept,
     };
     let caption = Some(message.text.clone()).filter(|t| !t.is_empty());
     let context = context.map(Box::new);
@@ -1292,6 +1330,31 @@ impl Session {
                 tokio::spawn(earlier(client, handle, shared, (chat, id, from_me, ts)));
             }
             Command::Avatar { id } => self.want(id, false),
+            Command::Send {
+                chat,
+                message,
+                again,
+            } => {
+                // Logged as it is queued, so a send the session ends before is not lost: it is
+                // marked failed then, and can be sent again.
+                self.store.append(vec![if again {
+                    Update::Status {
+                        chat: chat.clone(),
+                        ids: vec![message.id.clone()],
+                        status: Status::Pending,
+                    }
+                } else {
+                    Update::Message {
+                        chat: chat.clone(),
+                        message: message.clone(),
+                    }
+                }]);
+                let _ = work.send(Command::Send {
+                    chat,
+                    message,
+                    again,
+                });
+            }
             command => {
                 let _ = work.send(command);
             }
