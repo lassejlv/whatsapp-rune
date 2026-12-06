@@ -372,6 +372,16 @@ pub enum Update {
         id: ChatId,
         at: i64,
     },
+    /// A chat was archived, or brought back. Archiving unpins it.
+    Archive {
+        id: ChatId,
+        archived: bool,
+    },
+    /// The account's setting for whether a new message brings its chat out of the archive
+    /// (WhatsApp's "keep chats archived", inverted).
+    Unarchiving {
+        on: bool,
+    },
     /// A chat's profile picture: a file in the app's avatar folder, or none.
     Avatar {
         id: String,
@@ -481,6 +491,8 @@ pub struct Chat {
     pub muted: i64,
     /// Pinned at this Unix second; 0 when it isn't. Pinned chats lead the list.
     pub pinned: i64,
+    /// Kept out of the list, in the archive.
+    pub archived: bool,
 }
 
 impl Chat {
@@ -497,6 +509,7 @@ impl Chat {
             complete: false,
             muted: 0,
             pinned: 0,
+            archived: false,
         }
     }
 
@@ -645,6 +658,10 @@ pub struct State {
     pub staged: Vec<Staged>,
     pub search: TextEdit,
     pub searching: bool,
+    /// The list shows the archived chats instead of the others.
+    pub archive_open: bool,
+    /// A new message brings its chat out of the archive (see [`Update::Unarchiving`]).
+    pub unarchiving: bool,
     pub finding: Option<Finding>,
     pub sidebar: PaneState,
     pub menu: Option<Menu>,
@@ -708,6 +725,8 @@ impl State {
             staged: Vec::new(),
             search: TextEdit::new(""),
             searching: false,
+            archive_open: false,
+            unarchiving: false,
             finding: None,
             sidebar: PaneState::new(320.0).range(260.0, 440.0),
             menu: None,
@@ -900,10 +919,16 @@ impl State {
                 // Worth a notification: it came just now, to a window that isn't in front.
                 let note = (incoming && !self.focused && message.ts >= now - RECENT)
                     .then(|| (message.sender.clone(), message.preview()));
+                let unarchiving = self.unarchiving;
                 let c = self.chat(&chat);
                 if c.insert(message) && incoming {
                     c.typing = None;
                     let loud = !c.is_muted(now);
+                    // Unless the account keeps chats archived, news brings a chat back; a
+                    // muted one stays where it is. Every device does this itself.
+                    if c.archived && unarchiving && loud {
+                        c.archived = false;
+                    }
                     if reading {
                         self.send(Command::MarkRead {
                             chat: chat.clone(),
@@ -1045,6 +1070,15 @@ impl State {
                 let id = self.canon(id);
                 self.chat(&id).pinned = at;
             }
+            Update::Archive { id, archived } => {
+                let id = self.canon(id);
+                let c = self.chat(&id);
+                c.archived = archived;
+                if archived {
+                    c.pinned = 0;
+                }
+            }
+            Update::Unarchiving { on } => self.unarchiving = on,
             Update::Edited {
                 chat,
                 id,
@@ -1202,6 +1236,8 @@ impl State {
             if chat.pinned == 0 {
                 chat.pinned = old.pinned;
             }
+            // A pinned chat isn't archived; otherwise either address being archived is.
+            chat.archived = chat.pinned == 0 && (chat.archived || old.archived);
             chat.revision += 1;
             if chat.name.is_none() {
                 chat.name = old.name;
@@ -1316,14 +1352,27 @@ impl State {
         query.is_empty() || name.to_lowercase().contains(query) || user_part(id).contains(query)
     }
 
-    /// The chats the list shows: all of them, or those matching the search.
+    /// The chats the list shows: those matching the search, archived or not; or else those
+    /// out of the archive, or (while it is open) those in it.
     pub fn visible(&self) -> Vec<&Chat> {
         let query = self.search.text.trim().to_lowercase();
+        let chats = self.order.iter().filter_map(|id| self.chats.get(id));
+        if query.is_empty() {
+            chats.filter(|c| c.archived == self.archive_open).collect()
+        } else {
+            chats
+                .filter(|c| self.matches(&self.chat_name(c), &c.id, &query))
+                .collect()
+        }
+    }
+
+    /// How many chats are in the archive.
+    pub fn archived_count(&self) -> usize {
         self.order
             .iter()
             .filter_map(|id| self.chats.get(id))
-            .filter(|c| self.matches(&self.chat_name(c), &c.id, &query))
-            .collect()
+            .filter(|c| c.archived)
+            .count()
     }
 
     /// People a search finds who have no chat yet, by name.
@@ -1453,6 +1502,28 @@ impl State {
         self.send(Command::Pin {
             chat: id.to_owned(),
             at,
+        });
+    }
+
+    /// Moves a chat into the archive, or out. Archiving a pinned chat unpins it, as
+    /// WhatsApp does.
+    pub fn archive(&mut self, id: &str, archived: bool) {
+        let Some(chat) = self.chats.get(id) else {
+            return;
+        };
+        if chat.archived == archived {
+            return;
+        }
+        if archived && chat.is_pinned() {
+            self.pin(id, false);
+        }
+        self.apply(Update::Archive {
+            id: id.to_owned(),
+            archived,
+        });
+        self.send(Command::Archive {
+            chat: id.to_owned(),
+            archived,
         });
     }
 
@@ -2264,6 +2335,9 @@ impl State {
             pic: a.pic.clone(),
             at: a.at,
         }));
+        if self.unarchiving {
+            out.push(Update::Unarchiving { on: true });
+        }
         for chat in self.chats.values() {
             out.push(Update::History {
                 chat: chat.id.clone(),
@@ -2284,6 +2358,12 @@ impl State {
                 out.push(Update::Pin {
                     id: chat.id.clone(),
                     at: chat.pinned,
+                });
+            }
+            if chat.archived {
+                out.push(Update::Archive {
+                    id: chat.id.clone(),
+                    archived: true,
                 });
             }
         }
@@ -2368,6 +2448,8 @@ impl State {
         self.clear_staged();
         self.search = TextEdit::new("");
         self.searching = false;
+        self.archive_open = false;
+        self.unarchiving = false;
         self.finding = None;
         self.menu = None;
         self.online = false;

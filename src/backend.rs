@@ -106,6 +106,11 @@ pub enum Command {
         chat: String,
         at: i64,
     },
+    /// Archive a chat, or bring it back.
+    Archive {
+        chat: String,
+        archived: bool,
+    },
     /// Mute a chat until this Unix second (`i64::MAX` for always), or unmute it (0).
     Mute {
         chat: String,
@@ -741,6 +746,26 @@ async fn carry_out(
                 };
                 if !matches!(done, Ok(Ok(()))) {
                     note("pin failed");
+                }
+            }
+            Command::Archive { chat, archived } => {
+                store.append(vec![Update::Archive {
+                    id: chat.clone(),
+                    archived,
+                }]);
+                let Some(to) = shared.wire(&chat) else {
+                    continue;
+                };
+                // No message range: WhatsApp takes that as safe from a device that may not
+                // have every message of the chat.
+                let actions = client.chat_actions();
+                let done = if archived {
+                    timeout(SEND_TIMEOUT, actions.archive_chat(&to, None)).await
+                } else {
+                    timeout(SEND_TIMEOUT, actions.unarchive_chat(&to, None)).await
+                };
+                if !matches!(done, Ok(Ok(()))) {
+                    note("archive failed");
                 }
             }
             Command::Mute { chat, until } => {
@@ -1707,6 +1732,16 @@ impl Session {
                 };
                 self.emit(vec![Update::Mute { id, until }]);
             }
+            Event::ArchiveUpdate(archive) => {
+                let id = self.chat(&archive.jid, None).await;
+                let archived = archive.action.archived == Some(true);
+                self.emit(vec![Update::Archive { id, archived }]);
+            }
+            Event::UnarchiveChatsSettingUpdate(setting) => {
+                self.emit(vec![Update::Unarchiving {
+                    on: setting.unarchive_chats,
+                }]);
+            }
             Event::PinUpdate(pin) => {
                 let id = self.chat(&pin.jid, None).await;
                 let at = if pin.action.pinned == Some(true) {
@@ -2132,6 +2167,12 @@ impl Session {
                 updates.push(Update::Pin {
                     id: chat.clone(),
                     at: i64::from(at),
+                });
+            }
+            if conversation.archived == Some(true) {
+                updates.push(Update::Archive {
+                    id: chat.clone(),
+                    archived: true,
                 });
             }
             if !messages.is_empty() {
