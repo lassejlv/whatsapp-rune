@@ -842,6 +842,11 @@ async fn attach(
     } else {
         shared.folders.media.join(path)
     };
+    // Checked before the file is read: one too large to send is never loaded whole.
+    let size = tokio::fs::metadata(&path).await.ok()?.len();
+    if size > LARGEST as u64 {
+        return None;
+    }
     let kind = message.kind;
     let out = tokio::task::spawn_blocking(move || files::outgoing(&path, kind))
         .await
