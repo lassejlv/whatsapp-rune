@@ -905,11 +905,13 @@ impl State {
                     c.complete = true;
                 }
             }
+            // The message keeps the time it was put in the list at: `ts` is only when the
+            // send finished, and changing a message's time in place would unsort the list.
             Update::Sent {
                 chat,
                 local,
                 id,
-                ts,
+                ts: _,
             } => {
                 let chat = self.canon(chat);
                 if self.replying.as_deref() == Some(local.as_str()) {
@@ -926,7 +928,6 @@ impl State {
                             let old = c.messages.remove(pos);
                             c.revision += 1;
                             if let Some(existing) = c.find(&id) {
-                                existing.ts = ts.max(existing.ts);
                                 if old.status.rank() > existing.status.rank() {
                                     existing.status = old.status;
                                 }
@@ -959,7 +960,6 @@ impl State {
                     } else {
                         if let Some(m) = c.find(&local) {
                             m.id = id.clone();
-                            m.ts = ts.max(m.ts);
                             if m.status == Status::Pending {
                                 m.status = Status::Sent;
                             }
