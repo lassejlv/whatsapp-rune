@@ -1165,6 +1165,9 @@ impl State {
 
     /// Moves everything kept under `from` to `to`: its chat, its name, and every mention.
     fn alias(&mut self, from: String, to: String) {
+        // `to` may itself have become another address's: everything goes to where it points,
+        // and an alias that leads back to `from` would make a loop.
+        let to = self.canon(to);
         if from == to || self.aliases.get(&from) == Some(&to) {
             return;
         }
@@ -2385,5 +2388,26 @@ mod tests {
             state.editing.as_ref().map(|e| e.id.as_str()),
             Some("3EB0RENAMED")
         );
+    }
+
+    #[test]
+    fn an_alias_to_an_aliased_address_goes_to_where_that_points() {
+        let mut state = linked();
+        state.apply(Update::Alias {
+            from: "b@lid".into(),
+            to: "c@s.whatsapp.net".into(),
+        });
+        state.apply(Update::Alias {
+            from: "a@lid".into(),
+            to: "b@lid".into(),
+        });
+        assert_eq!(state.aliases["a@lid"], "c@s.whatsapp.net");
+        // An alias back to where an address already leads changes nothing.
+        state.apply(Update::Alias {
+            from: "c@s.whatsapp.net".into(),
+            to: "b@lid".into(),
+        });
+        assert!(!state.aliases.contains_key("c@s.whatsapp.net"));
+        assert_eq!(state.aliases["b@lid"], "c@s.whatsapp.net");
     }
 }
