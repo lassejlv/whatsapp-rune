@@ -279,7 +279,7 @@ fn chat_row(s: &State, chat: &Chat, t: &Theme) -> El {
     let name = s.chat_name(chat);
     let selected = s.selected.as_deref() == Some(chat.id.as_str());
     let unread = chat.unread > 0;
-    let last = chat.last();
+    let last = chat.last_said();
 
     let (preview, mark) = match (&chat.typing, last) {
         (Some((who, _)), _) if chat.is_group() => (format!("{} is typing", s.person(who)), None),

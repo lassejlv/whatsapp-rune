@@ -66,6 +66,8 @@ pub enum Kind {
     Call,
     Deleted,
     Other,
+    /// A line from the app itself, not a message anyone wrote: see [`Detail::SecurityCode`].
+    Info,
 }
 
 impl Kind {
@@ -85,6 +87,7 @@ impl Kind {
             Kind::Call => "Call",
             Kind::Deleted => "Message deleted",
             Kind::Other => "Unsupported message",
+            Kind::Info => "Security code changed",
         }
     }
 
@@ -200,6 +203,9 @@ pub enum Detail {
         /// How many options one person may pick.
         choose: u32,
     },
+    /// An info line: the person's security code changed (they reinstalled WhatsApp or
+    /// moved to a new phone), and this device now trusts their new one.
+    SecurityCode,
 }
 
 /// One shared contact: the name shown and its vCard.
@@ -258,6 +264,33 @@ impl Message {
         }
         counts.sort_by_key(|count| std::cmp::Reverse(count.1));
         counts
+    }
+
+    /// A line from the app itself rather than a message: it is never sent, counted as
+    /// unread, notified about or shown as a chat's last message.
+    pub fn is_info(&self) -> bool {
+        self.kind == Kind::Info
+    }
+
+    /// An info line saying the security code with a person changed, placed just before
+    /// the message whose sending found it out. `before` is that message.
+    pub fn security_code_changed(before: &Message) -> Message {
+        Message {
+            id: format!("security-{}", before.id),
+            from_me: true,
+            sender: None,
+            sender_name: None,
+            kind: Kind::Info,
+            text: String::new(),
+            ts: before.ts - 1,
+            status: Status::Sent,
+            media: None,
+            quote: None,
+            reactions: Vec::new(),
+            edited: false,
+            forwarded: false,
+            detail: Some(Box::new(Detail::SecurityCode)),
+        }
     }
 
     pub fn my_reaction(&self) -> Option<&str> {
@@ -527,6 +560,11 @@ impl Chat {
 
     pub fn last(&self) -> Option<&Message> {
         self.messages.last()
+    }
+
+    /// The last message someone wrote, for the chat list: info lines are left out.
+    pub fn last_said(&self) -> Option<&Message> {
+        self.messages.iter().rev().find(|m| !m.is_info())
     }
 
     pub fn last_ts(&self) -> i64 {
@@ -912,7 +950,7 @@ impl State {
                 let chat = self.canon(chat);
                 let message = self.canon_message(message);
                 let reading = self.focused && self.selected.as_deref() == Some(chat.as_str());
-                let incoming = !message.from_me;
+                let incoming = !message.from_me && !message.is_info();
                 self.learn_sender(&message);
                 let read = (message.id.clone(), message.sender.clone());
                 let now = self.clock.now;
@@ -1324,6 +1362,16 @@ impl State {
             Some(name) => name.clone(),
             None if chat.is_group() => "Group".to_owned(),
             None => self.person(&chat.id),
+        }
+    }
+
+    /// The words of an info line in a chat.
+    pub fn info_words(&self, chat: &Chat, m: &Message) -> String {
+        match m.detail.as_deref() {
+            Some(Detail::SecurityCode) => {
+                format!("Your security code with {} changed", self.chat_name(chat))
+            }
+            _ => m.kind.label().to_owned(),
         }
     }
 
@@ -1764,7 +1812,7 @@ impl State {
     /// Whether WhatsApp still lets this account delete a message for everyone.
     pub fn can_unsend(&self, m: &Message) -> bool {
         m.from_me
-            && m.kind != Kind::Deleted
+            && !matches!(m.kind, Kind::Deleted | Kind::Info)
             && !matches!(m.status, Status::Pending | Status::Failed)
             && self.clock.now - m.ts < UNSEND_WINDOW
     }
@@ -2579,6 +2627,55 @@ mod tests {
         });
         assert!(!state.aliases.contains_key("c@s.whatsapp.net"));
         assert_eq!(state.aliases["b@lid"], "c@s.whatsapp.net");
+    }
+
+    #[test]
+    fn a_changed_security_code_is_a_quiet_line_before_the_message() {
+        let mut state = linked();
+        let id = send_hej(&mut state);
+        state.set_focused(false);
+        let unread = state.chats[ASTRID].unread;
+        let notes = state.notes.len();
+        let hej = state.chats[ASTRID].message(&id).expect("sent").clone();
+        let info = Message::security_code_changed(&hej);
+        for _ in 0..2 {
+            state.apply(Update::Message {
+                chat: ASTRID.into(),
+                message: info.clone(),
+            });
+        }
+        let chat = &state.chats[ASTRID];
+        assert_eq!(chat.unread, unread, "not unread");
+        assert_eq!(state.notes.len(), notes, "no notification");
+        assert_eq!(chat.messages.iter().filter(|m| m.is_info()).count(), 1);
+        let at = |id: &str| chat.messages.iter().position(|m| m.id == id);
+        assert_eq!(
+            at(&info.id).map(|i| i + 1),
+            at(&id),
+            "just before the message"
+        );
+        assert_eq!(chat.last_said().map(|m| m.id.as_str()), Some(id.as_str()));
+        assert_eq!(
+            state.info_words(chat, &info),
+            "Your security code with Astrid Holm changed"
+        );
+        assert!(!state.can_edit(&info) && !state.can_unsend(&info) && !state.can_forward(&info));
+
+        // It is logged like any message and reads back the same.
+        let line = serde_json::to_string(&Update::Message {
+            chat: ASTRID.into(),
+            message: info.clone(),
+        })
+        .expect("it serializes");
+        let back: Update = serde_json::from_str(&line).expect("it reads back");
+        assert!(matches!(back, Update::Message { message, .. } if message == info));
+
+        // A message logged before info lines existed still loads.
+        let old: Update = serde_json::from_str(
+            r#"{"Message":{"chat":"4512@s.whatsapp.net","message":{"id":"o1","from_me":false,"kind":"Text","text":"Hej","ts":5,"status":"Delivered"}}}"#,
+        )
+        .expect("an old message");
+        assert!(matches!(old, Update::Message { message, .. } if !message.is_info()));
     }
 
     #[test]
