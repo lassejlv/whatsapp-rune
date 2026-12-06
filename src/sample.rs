@@ -42,6 +42,25 @@ pub const SCENES: &[Scene] = &[
         s.draft = rune::TextEdit::new("Skal vi sige onsdag?");
         s.draft.focused = true;
     }),
+    ("edit", |s| {
+        open(s, ASTRID);
+        s.apply(Update::Edited {
+            chat: ASTRID.into(),
+            id: "a8".into(),
+            text: "Enig. Jeg ringer til banken mandag kl. 9".into(),
+        });
+        s.apply(Update::Message {
+            chat: ASTRID.into(),
+            message: status(
+                Status::Read,
+                msg("a10", true, "Jeg tager kage med", NOW - 2 * MIN),
+            ),
+        });
+        s.draft = rune::TextEdit::new("Halvfærdig");
+        s.start_edit("a10");
+        s.draft = rune::TextEdit::new("Jeg tager kage og kaffe med");
+        s.draft.focused = true;
+    }),
     ("attach", |s| {
         open(s, ASTRID);
         for (name, size, kind) in [

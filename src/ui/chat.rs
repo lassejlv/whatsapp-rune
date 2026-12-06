@@ -5,8 +5,8 @@ use std::path::PathBuf;
 use std::rc::Rc;
 
 use rune::{
-    Color, El, FileDialogOptions, GrowthSpec, PointerPress, PopupItem, PopupMenu, ScrollSpec,
-    SurfaceFit, Tx, col, icon, row, text,
+    Color, El, FileDialogOptions, GrowthSpec, MessageButton, MessageDialog, PointerPress,
+    PopupItem, PopupMenu, ScrollSpec, SurfaceFit, Tx, col, icon, row, text,
 };
 use rune_kit::TextArea;
 use rune_kit::shell::Toolbar;
@@ -206,7 +206,11 @@ fn meta(s: &State, m: &Message, t: &Theme, light: bool) -> El {
     } else {
         t.text_3
     };
-    let mut meta = row().gap(4.0).center_y().child(
+    let mut meta = row().gap(4.0).center_y();
+    if m.edited {
+        meta = meta.child(text("Edited").font(t.font(11.0, 400.0)).color(ink));
+    }
+    meta = meta.child(
         text(s.clock.time(m.ts))
             .font(t.numeric(11.0, 400.0))
             .color(ink),
@@ -758,6 +762,7 @@ fn menu(s: &mut State, id: &str, at: PointerPress, tx: &mut Tx) {
         return;
     };
     let known = !matches!(m.status, Status::Pending | Status::Failed);
+    let (editable, unsendable) = (s.can_edit(m), s.can_unsend(m));
     let file = m.media.as_ref().and_then(|x| s.file_of(x));
     let fetchable = m
         .media
@@ -774,6 +779,9 @@ fn menu(s: &mut State, id: &str, at: PointerPress, tx: &mut Tx) {
         items = items
             .item(PopupItem::new("reply", "Reply"))
             .submenu("React", react);
+    }
+    if editable {
+        items = items.item(PopupItem::new("edit", "Edit"));
     }
     if !m.text.is_empty() {
         items = items.item(PopupItem::new("copy", "Copy"));
@@ -794,6 +802,11 @@ fn menu(s: &mut State, id: &str, at: PointerPress, tx: &mut Tx) {
     if m.from_me && m.status == Status::Failed {
         items = items.separator().item(PopupItem::new("retry", "Try again"));
     }
+    if unsendable {
+        items = items
+            .separator()
+            .item(PopupItem::new("unsend", "Delete for everyone"));
+    }
     if items.entries().is_empty() {
         return;
     }
@@ -803,6 +816,17 @@ fn menu(s: &mut State, id: &str, at: PointerPress, tx: &mut Tx) {
         at,
         move |s: &mut State, picked: Option<&str>, tx: &mut Tx| match picked {
             Some("reply") => s.reply_to(&id),
+            Some("edit") => s.start_edit(&id),
+            Some("unsend") => {
+                let asked = MessageDialog::warning("Delete this message for everyone?")
+                    .detail("It is removed from this chat on every phone and computer.")
+                    .button(MessageButton::destructive("Delete"))
+                    .button(MessageButton::cancel("Cancel"))
+                    .show();
+                if asked == Some(0) {
+                    s.unsend(&id);
+                }
+            }
             Some("copy") => tx.copy(words),
             Some("open") => s.open_media(&id, tx),
             Some("reveal") => {
@@ -839,8 +863,24 @@ fn quiet_button(t: &Theme, key: &str, label: &str, glyph: &'static rune::Icon, s
 /// What the draft answers, above the field.
 fn replying(s: &State, chat: &Chat, m: &Message, t: &Theme) -> El {
     let author = s.author(m.from_me, m.sender.as_deref(), chat);
+    strip(t, "replying", format!("Replying to {author}"), m.preview()).child(
+        quiet_button(t, "reply-cancel", "Cancel reply", &parts::X, 26.0)
+            .on_press(|s: &mut State| s.replying = None),
+    )
+}
+
+/// The message the draft changes, above the field.
+fn editing(m: &Message, t: &Theme) -> El {
+    strip(t, "editing", "Editing message".to_owned(), m.preview()).child(
+        quiet_button(t, "edit-cancel", "Cancel editing", &parts::X, 26.0)
+            .on_press(|s: &mut State| s.cancel_edit()),
+    )
+}
+
+/// A quiet strip above the field: a rule, a title and one line of the message it is about.
+fn strip(t: &Theme, key: &str, title: String, body: String) -> El {
     row()
-        .key("replying")
+        .key(key)
         .w_full()
         .gap(8.0)
         .pl(8.0)
@@ -855,21 +895,17 @@ fn replying(s: &State, chat: &Chat, m: &Message, t: &Theme) -> El {
                 .min_w(0.0)
                 .shrink()
                 .child(
-                    text(format!("Replying to {author}"))
+                    text(title)
                         .font(t.font(12.0, 500.0))
                         .color(t.text_2)
                         .truncate(),
                 )
                 .child(
-                    text(m.preview())
+                    text(body)
                         .font(t.font(13.0, 400.0))
                         .color(t.text_3)
                         .truncate(),
                 ),
-        )
-        .child(
-            quiet_button(t, "reply-cancel", "Cancel reply", &parts::X, 26.0)
-                .on_press(|s: &mut State| s.replying = None),
         )
 }
 
@@ -932,7 +968,8 @@ fn staged(s: &State, t: &Theme) -> El {
 /// the line.
 fn composer(s: &State, chat: &Chat, t: &Theme) -> El {
     let k = &t.k;
-    let ready = !s.draft.text.trim().is_empty() || !s.staged.is_empty();
+    let editing_now = s.editing.is_some();
+    let ready = !s.draft.text.trim().is_empty() || (!editing_now && !s.staged.is_empty());
     let field = TextArea::new(&s.draft)
         .plain()
         .placeholder("Message")
@@ -943,12 +980,16 @@ fn composer(s: &State, chat: &Chat, t: &Theme) -> El {
         .on_change(|s: &mut State, _: &mut Tx| s.typed())
         .on_input_paste(|s: &mut State, content, _: &mut Tx| s.paste(content))
         .on_key(|s: &mut State, ev: &rune::KeyEvent, _: &mut Tx| {
-            // Escape lets go of the reply before it leaves the field.
-            let cancels = ev.key == rune::Key::Escape && s.replying.is_some();
-            if cancels {
-                s.replying = None;
+            // Escape lets go of the edit or the reply before it leaves the field.
+            if ev.key != rune::Key::Escape {
+                return false;
             }
-            cancels
+            if s.editing.is_some() {
+                s.cancel_edit();
+                true
+            } else {
+                s.replying.take().is_some()
+            }
         })
         .on_submit(|s: &mut State, tx: &mut Tx| {
             s.send_draft();
@@ -975,12 +1016,22 @@ fn composer(s: &State, chat: &Chat, t: &Theme) -> El {
     let mut send = row()
         .key("send")
         .role("button")
-        .label("Send")
+        .label(if editing_now { "Save" } else { "Send" })
         .size(30.0, 30.0)
         .radius(15.0)
         .center()
         .focusable(ready)
-        .child(icon(&parts::ARROW_UP, 16.0).color(if ready { t.primary_ink } else { t.text_3 }));
+        .child(
+            icon(
+                if editing_now {
+                    &parts::CHECK
+                } else {
+                    &parts::ARROW_UP
+                },
+                16.0,
+            )
+            .color(if ready { t.primary_ink } else { t.text_3 }),
+        );
     if ready {
         let [near, far] = t.stone_shadow();
         send = send
@@ -1008,19 +1059,21 @@ fn composer(s: &State, chat: &Chat, t: &Theme) -> El {
         .fill(t.card)
         .border(1.0, if s.dropping { t.text_3 } else { t.edge })
         .box_shadow(t.card_shadow());
-    if let Some(m) = s.replying.as_ref().and_then(|id| chat.message(id)) {
+    if let Some(m) = s.editing.as_ref().and_then(|e| chat.message(&e.id)) {
+        card = card.child(editing(m, t));
+    } else if let Some(m) = s.replying.as_ref().and_then(|id| chat.message(id)) {
         card = card.child(replying(s, chat, m, t));
     }
-    if !s.staged.is_empty() {
+    if !s.staged.is_empty() && !editing_now {
         card = card.child(staged(s, t).pb(4.0));
     }
+    // An edit changes only the text, so there is nothing to attach.
+    let mut field_row = row().key("composer-row").w_full().items_end().gap(4.0);
+    if !editing_now {
+        field_row = field_row.child(col().pb(1.0).child(attach));
+    }
     card = card.child(
-        row()
-            .key("composer-row")
-            .w_full()
-            .items_end()
-            .gap(4.0)
-            .child(col().pb(1.0).child(attach))
+        field_row
             .child(col().grow(1.0).min_w(0.0).child(field))
             .child(col().pb(1.0).pl(2.0).child(send)),
     );

@@ -161,10 +161,23 @@ pub struct Message {
     /// Who reacted with what: an address ([`ME`] for this account) and an emoji.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reactions: Vec<(String, String)>,
+    /// The text was changed after it was sent.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub edited: bool,
 }
 
 /// The name this account goes by where an address is expected (a reaction's author).
 pub const ME: &str = "me";
+
+/// How long after sending WhatsApp lets a message be edited, and deleted for everyone.
+pub const EDIT_WINDOW: i64 = 15 * 60;
+pub const UNSEND_WINDOW: i64 = 60 * 60 * 60;
+
+/// A sent message whose text the draft is changing, and the draft it set aside.
+pub struct Editing {
+    pub id: String,
+    pub saved: String,
+}
 
 fn flat(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
@@ -541,6 +554,8 @@ pub struct State {
     pub draft: TextEdit,
     /// The message the draft answers, in the open chat.
     pub replying: Option<String>,
+    /// The message the draft is changing, in the open chat.
+    pub editing: Option<Editing>,
     /// Files that go with the next message.
     pub staged: Vec<Staged>,
     pub search: TextEdit,
@@ -598,6 +613,7 @@ impl State {
             selected: None,
             draft: TextEdit::new(""),
             replying: None,
+            editing: None,
             staged: Vec::new(),
             search: TextEdit::new(""),
             searching: false,
@@ -927,6 +943,7 @@ impl State {
             Update::Edited { chat, id, text } => {
                 let chat = self.canon(chat);
                 if let Some(m) = self.chat(&chat).find(&id) {
+                    m.edited |= m.text != text;
                     m.text = text;
                 }
             }
@@ -934,6 +951,7 @@ impl State {
                 let chat = self.canon(chat);
                 if let Some(m) = self.chat(&chat).find(&id) {
                     m.kind = Kind::Deleted;
+                    m.edited = false;
                     m.text.clear();
                     m.media = None;
                     m.quote = None;
@@ -1147,6 +1165,7 @@ impl State {
         if self.selected.as_deref() == Some(id) {
             return;
         }
+        self.cancel_edit();
         let draft = self.draft.text.clone();
         if let Some(previous) = self.selected.take().and_then(|p| self.chats.get_mut(&p)) {
             previous.draft = draft;
@@ -1283,6 +1302,10 @@ impl State {
     /// Sends the draft and the staged files to the open chat. With nothing to send, nothing
     /// happens. The text goes with the first file as its caption.
     pub fn send_draft(&mut self) {
+        if self.editing.is_some() {
+            self.save_edit();
+            return;
+        }
         let text = self.draft.text.trim().to_owned();
         if text.is_empty() && self.staged.is_empty() {
             return;
@@ -1406,8 +1429,107 @@ impl State {
 
     /// Starts answering a message in the open chat.
     pub fn reply_to(&mut self, id: &str) {
+        self.cancel_edit();
         self.replying = Some(id.to_owned());
         self.draft.focused = true;
+    }
+
+    /// Whether WhatsApp still lets this account change a message's text.
+    pub fn can_edit(&self, m: &Message) -> bool {
+        m.from_me
+            && m.kind == Kind::Text
+            && !matches!(m.status, Status::Pending | Status::Failed)
+            && self.clock.now - m.ts < EDIT_WINDOW
+    }
+
+    /// Whether WhatsApp still lets this account delete a message for everyone.
+    pub fn can_unsend(&self, m: &Message) -> bool {
+        m.from_me
+            && m.kind != Kind::Deleted
+            && !matches!(m.status, Status::Pending | Status::Failed)
+            && self.clock.now - m.ts < UNSEND_WINDOW
+    }
+
+    /// Puts a sent message's text in the draft to change it; the draft in progress waits.
+    pub fn start_edit(&mut self, id: &str) {
+        let Some(m) = self.current().and_then(|c| c.message(id)) else {
+            return;
+        };
+        if !self.can_edit(m) {
+            return;
+        }
+        let text = m.text.clone();
+        self.cancel_edit();
+        self.replying = None;
+        let saved = self.draft.text.clone();
+        self.draft = TextEdit::new(text);
+        self.draft.focused = true;
+        self.editing = Some(Editing {
+            id: id.to_owned(),
+            saved,
+        });
+    }
+
+    /// Stops editing and brings back the draft that was set aside.
+    pub fn cancel_edit(&mut self) {
+        if let Some(editing) = self.editing.take() {
+            self.draft = TextEdit::new(editing.saved);
+            self.draft.focused = true;
+        }
+    }
+
+    /// Sends the changed text. Empty or unchanged text changes nothing.
+    fn save_edit(&mut self) {
+        let Some(editing) = self.editing.as_ref() else {
+            return;
+        };
+        let text = self.draft.text.trim().to_owned();
+        let id = editing.id.clone();
+        let chat = self.selected.clone();
+        let changed = chat
+            .as_ref()
+            .and_then(|c| self.chats.get(c))
+            .and_then(|c| c.message(&id))
+            .is_some_and(|m| self.can_edit(m) && !text.is_empty() && m.text != text);
+        self.cancel_edit();
+        let (true, Some(chat)) = (changed, chat) else {
+            return;
+        };
+        self.apply(Update::Edited {
+            chat: chat.clone(),
+            id: id.clone(),
+            text: text.clone(),
+        });
+        self.send(Command::Edit { chat, id, text });
+    }
+
+    /// Deletes a message this account sent, for everyone in the open chat.
+    pub fn unsend(&mut self, id: &str) {
+        let Some(chat) = self.selected.clone() else {
+            return;
+        };
+        if !self
+            .chats
+            .get(&chat)
+            .and_then(|c| c.message(id))
+            .is_some_and(|m| self.can_unsend(m))
+        {
+            return;
+        }
+        if self.editing.as_ref().is_some_and(|e| e.id == id) {
+            self.cancel_edit();
+        }
+        if self.replying.as_deref() == Some(id) {
+            self.replying = None;
+        }
+        self.apply(Update::Deleted {
+            chat: chat.clone(),
+            id: id.to_owned(),
+        });
+        self.send(Command::Revoke {
+            chat,
+            id: id.to_owned(),
+        });
     }
 
     /// Adds files to send with the next message.
@@ -1881,6 +2003,7 @@ impl State {
         self.selected = None;
         self.draft = TextEdit::new("");
         self.replying = None;
+        self.editing = None;
         self.clear_staged();
         self.search = TextEdit::new("");
         self.searching = false;

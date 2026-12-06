@@ -65,6 +65,10 @@ fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         s.close_search();
         return true;
     }
+    if ev.key == Key::Escape && s.editing.is_some() {
+        s.cancel_edit();
+        return true;
+    }
     if ev.key == Key::Escape && s.replying.is_some() {
         s.replying = None;
         return true;
@@ -426,6 +430,105 @@ mod tests {
             state.chats[ASTRID].last().map(|m| m.text.as_str()),
             Some("Svar")
         );
+    }
+
+    /// A message this account sent `ago` seconds before the app clock.
+    fn sent(state: &mut State, id: &str, text: &str, ago: i64) {
+        let ts = state.clock.now - ago;
+        state.apply(Update::Message {
+            chat: ASTRID.into(),
+            message: Message {
+                id: id.into(),
+                from_me: true,
+                text: text.into(),
+                ts,
+                status: Status::Delivered,
+                ..Message::default()
+            },
+        });
+    }
+
+    #[test]
+    fn an_edit_changes_the_text_and_brings_the_draft_back() {
+        let mut state = linked();
+        state.select(ASTRID);
+        sent(&mut state, "e1", "Vi ses kl 18", 60);
+        state.draft = rune::TextEdit::new("Halvfærdig");
+        state.start_edit("e1");
+        assert_eq!(state.draft.text, "Vi ses kl 18");
+        let mut rt = runtime(state);
+        assert!(
+            rt.find("editing").is_some(),
+            "the strip says what is edited"
+        );
+        rt.state.draft = rune::TextEdit::new("Vi ses kl 19");
+        tap(&mut rt, "send");
+        let m = rt.state.chats[ASTRID].message("e1").expect("the message");
+        assert_eq!((m.text.as_str(), m.edited), ("Vi ses kl 19", true));
+        assert_eq!(rt.state.draft.text, "Halvfærdig");
+        assert!(rt.state.editing.is_none());
+        assert_eq!(
+            rt.state.chats[ASTRID].last().map(|m| m.id.as_str()),
+            Some("e1"),
+            "an edit sends no new message"
+        );
+    }
+
+    #[test]
+    fn escape_lets_go_of_an_edit_without_changing_anything() {
+        let mut state = linked();
+        state.select(ASTRID);
+        sent(&mut state, "e1", "Vi ses kl 18", 60);
+        state.draft = rune::TextEdit::new("Halvfærdig");
+        state.start_edit("e1");
+        state.draft = rune::TextEdit::new("Noget andet");
+        state.draft.focused = true;
+        let mut rt = runtime(state);
+        rt.key(KeyEvent {
+            key: Key::Escape,
+            mods: Default::default(),
+        });
+        settle(&mut rt);
+        let m = rt.state.chats[ASTRID].message("e1").expect("the message");
+        assert_eq!((m.text.as_str(), m.edited), ("Vi ses kl 18", false));
+        assert_eq!(rt.state.draft.text, "Halvfærdig");
+    }
+
+    #[test]
+    fn only_recent_own_messages_can_be_edited_or_deleted() {
+        let mut state = linked();
+        state.select(ASTRID);
+        sent(&mut state, "new", "Nu", 60);
+        sent(&mut state, "old", "I går", 20 * 60);
+        sent(&mut state, "ancient", "Sidste uge", 7 * 86_400);
+        let can = |s: &State, id: &str| {
+            let m = s.chats[ASTRID].message(id).expect("a message");
+            (s.can_edit(m), s.can_unsend(m))
+        };
+        assert_eq!(can(&state, "new"), (true, true));
+        assert_eq!(can(&state, "old"), (false, true));
+        assert_eq!(can(&state, "ancient"), (false, false));
+        assert_eq!(can(&state, "a7"), (false, false), "someone else's");
+        state.start_edit("old");
+        assert!(state.editing.is_none());
+    }
+
+    #[test]
+    fn deleting_for_everyone_leaves_a_deleted_message() {
+        let mut state = linked();
+        state.select(ASTRID);
+        sent(&mut state, "d1", "Forkert chat", 60);
+        state.reply_to("d1");
+        state.unsend("d1");
+        let m = state.chats[ASTRID]
+            .message("d1")
+            .expect("the message stays");
+        assert_eq!((m.kind, m.text.as_str()), (Kind::Deleted, ""));
+        assert!(state.replying.is_none());
+        let mut relaunched = State::new();
+        relaunched.restore(state.snapshot());
+        let m = relaunched.chats[ASTRID].message("d1").expect("kept");
+        assert_eq!(m.kind, Kind::Deleted);
     }
 
     #[test]

@@ -28,8 +28,8 @@ use whatsapp_rust::wacore_binary::JidExt;
 use whatsapp_rust::waproto::protobuf::MessageField;
 use whatsapp_rust::waproto::whatsapp as wa;
 use whatsapp_rust::{
-    Jid, PresencePolicy, ProfilePictureLookup, ProfilePictureRequest, ProfilePictureTarget,
-    ProfilePictureType, UploadOptions,
+    EditOptions, Jid, PresencePolicy, ProfilePictureLookup, ProfilePictureRequest,
+    ProfilePictureTarget, ProfilePictureType, RevokeType, UploadOptions,
 };
 
 use crate::files;
@@ -55,6 +55,17 @@ pub enum Command {
         from_me: bool,
         sender: Option<String>,
         emoji: String,
+    },
+    /// Change the text of a message this account sent.
+    Edit {
+        chat: String,
+        id: String,
+        text: String,
+    },
+    /// Delete a message this account sent, for everyone.
+    Revoke {
+        chat: String,
+        id: String,
     },
     /// Fetch a message's file into the media folder.
     Fetch {
@@ -562,6 +573,35 @@ async fn carry_out(
                     .and_then(|s| shared.wire(&s))
                     .map(|jid| jid.to_string());
                 let _ = timeout(SEND_TIMEOUT, client.send_reaction_raw(to, key, &emoji)).await;
+            }
+            Command::Edit { chat, id, text } => {
+                // The UI already shows the new text; the log has to agree after a relaunch.
+                store.append(vec![Update::Edited {
+                    chat: chat.clone(),
+                    id: id.clone(),
+                    text: text.clone(),
+                }]);
+                let Some(to) = shared.wire(&chat) else {
+                    continue;
+                };
+                let body = text_message(&text, None);
+                let edit = client.edit_message_raw(to, id, body, EditOptions::default());
+                if !matches!(timeout(SEND_TIMEOUT, edit).await, Ok(Ok(_))) {
+                    note("edit failed");
+                }
+            }
+            Command::Revoke { chat, id } => {
+                store.append(vec![Update::Deleted {
+                    chat: chat.clone(),
+                    id: id.clone(),
+                }]);
+                let Some(to) = shared.wire(&chat) else {
+                    continue;
+                };
+                let revoke = client.revoke_message_raw(to, id, RevokeType::Sender);
+                if !matches!(timeout(SEND_TIMEOUT, revoke).await, Ok(Ok(_))) {
+                    note("delete failed");
+                }
             }
             Command::MarkRead { chat, messages } => {
                 // The UI already shows the chat as read; the log has to agree after a relaunch.
@@ -1555,6 +1595,7 @@ impl Session {
                         media,
                         quote: self.quote(message).await,
                         reactions: Vec::new(),
+                        edited: false,
                     },
                 }
             }
@@ -1722,6 +1763,7 @@ impl Session {
                     media,
                     quote: self.quote(message).await,
                     reactions,
+                    edited: false,
                 });
             }
 

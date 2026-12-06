@@ -1,9 +1,8 @@
 #!/bin/sh
-# Builds the Mac app: target/bundle/WhatsApp Rune.app. With --install it is also copied to
-# ~/Applications. macOS only announces messages for an app that runs from a bundle.
+# Builds the Mac app: target/bundle/WhatsApp Rune.app. scripts/install.sh builds it and puts
+# it in /Applications. macOS only announces messages for an app that runs from a bundle.
 #
 #   scripts/bundle.sh             # build the bundle
-#   scripts/bundle.sh --install   # build it and put it in ~/Applications
 #   SIGN="Developer ID Application: …" scripts/bundle.sh   # sign with an identity
 #
 # Without SIGN the bundle is signed ad hoc, and macOS asks about notifications again after
@@ -46,14 +45,3 @@ PLIST
 codesign --force --sign "${SIGN:--}" "$APP"
 echo "Built $APP"
 
-if [ "${1:-}" = "--install" ]; then
-  DEST="$HOME/Applications/$NAME.app"
-  if pgrep -f "$DEST/Contents/MacOS/$EXE" >/dev/null; then
-    echo "$NAME is running. Quit it, then run this again." >&2
-    exit 1
-  fi
-  mkdir -p "$HOME/Applications"
-  rm -rf "$DEST"
-  ditto "$APP" "$DEST"
-  echo "Installed $DEST"
-fi
