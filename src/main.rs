@@ -1026,6 +1026,320 @@ mod tests {
         assert!(rt.state.replying.is_none());
     }
 
+    /// Opens the menu of a chat in the list.
+    fn chat_menu(rt: &mut Runtime<State>, chat: &str) -> rune::PopupMenu {
+        let (x, y) = rt.find(&format!("chat-{chat}")).expect("a chat row");
+        rt.secondary_down(x, y);
+        rt.secondary_up(x, y);
+        settle(rt);
+        rt.popup_menu().expect("a menu").clone()
+    }
+
+    #[test]
+    fn a_chat_pinned_from_its_menu_leads_the_list() {
+        use crate::sample::MOR;
+        let mut rt = runtime(linked());
+        assert_ne!(rt.state.order[0], MOR);
+        let menu = chat_menu(&mut rt, MOR);
+        assert!(menu.find("pin").is_some_and(|i| i.is_enabled()));
+        assert!(menu.find("unpin").is_none());
+        assert!(menu.find("mute:8h").is_some());
+        rt.resolve_popup(Some("pin")).expect("the menu answers");
+        settle(&mut rt);
+        assert!(rt.state.chats[MOR].is_pinned());
+        assert_eq!(rt.state.order[0], MOR, "a pinned chat goes to the top");
+        assert!(
+            rt.find(&format!("chat-{MOR}/lines/line2/pinned")).is_some(),
+            "and shows it is pinned"
+        );
+        assert!(chat_menu(&mut rt, MOR).find("unpin").is_some());
+        rt.resolve_popup(Some("unpin")).expect("the menu answers");
+        settle(&mut rt);
+        assert!(!rt.state.chats[MOR].is_pinned());
+        assert_ne!(rt.state.order[0], MOR);
+    }
+
+    #[test]
+    fn pinned_chats_come_first_latest_pin_first_and_survive_a_relaunch() {
+        use crate::sample::{MADS, MOR, SOREN};
+        let mut state = linked();
+        let rest: Vec<String> = state.order.clone();
+        state.apply_all([
+            Update::Pin {
+                id: SOREN.into(),
+                at: 100,
+            },
+            Update::Pin {
+                id: MOR.into(),
+                at: 200,
+            },
+        ]);
+        assert_eq!(&state.order[..2], [MOR, SOREN]);
+        let unpinned: Vec<&String> = rest
+            .iter()
+            .filter(|id| ![MOR, SOREN].contains(&id.as_str()))
+            .collect();
+        assert_eq!(
+            state.order[2..].iter().collect::<Vec<_>>(),
+            unpinned,
+            "the rest keep their order"
+        );
+
+        // Search still finds what it finds, pinned or not.
+        state.search = rune::TextEdit::new("mads");
+        let found: Vec<&str> = state.visible().iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(found.len(), 1);
+        assert_ne!(found[0], MOR);
+        state.search = rune::TextEdit::new("");
+
+        let mut relaunched = State::new();
+        relaunched.restore(state.snapshot());
+        assert_eq!(relaunched.order, state.order);
+        assert_eq!(relaunched.chats[MOR].pinned, 200);
+
+        // A pin taken back from another device.
+        relaunched.apply(Update::Pin {
+            id: MOR.into(),
+            at: 0,
+        });
+        assert_eq!(relaunched.order[0], SOREN);
+        assert!(!relaunched.chats[MADS].is_pinned());
+    }
+
+    #[test]
+    fn a_fourth_pin_is_refused() {
+        use crate::sample::{MADS, MOR, SOREN};
+        let mut state = linked();
+        for (at, id) in [MOR, SOREN, GROUP].into_iter().enumerate() {
+            state.pin(id, true);
+            assert!(state.chats[id].is_pinned(), "pin {at} is taken");
+        }
+        assert!(!state.can_pin());
+        state.pin(MADS, true);
+        assert!(!state.chats[MADS].is_pinned(), "WhatsApp allows three");
+        let mut rt = runtime(state);
+        let menu = chat_menu(&mut rt, MADS);
+        assert!(
+            menu.find("pin").is_some_and(|i| !i.is_enabled()),
+            "the menu offers no fourth"
+        );
+    }
+
+    #[test]
+    fn a_chat_muted_from_its_menu_is_muted_and_can_be_unmuted() {
+        let mut rt = runtime(linked());
+        let now = rt.state.clock.now;
+        assert!(!rt.state.chats[GROUP].is_muted(now));
+        let menu = chat_menu(&mut rt, GROUP);
+        assert!(menu.find("unmute").is_none());
+        assert!(menu.find("read").is_some(), "it has unread messages");
+        rt.resolve_popup(Some("mute:8h")).expect("the menu answers");
+        settle(&mut rt);
+        assert_eq!(rt.state.chats[GROUP].muted, now + 8 * 60 * 60);
+        assert!(chat_menu(&mut rt, GROUP).find("unmute").is_some());
+        rt.resolve_popup(Some("unmute")).expect("the menu answers");
+        settle(&mut rt);
+        assert_eq!(rt.state.chats[GROUP].muted, 0);
+        chat_menu(&mut rt, GROUP);
+        rt.resolve_popup(Some("mute:always"))
+            .expect("the menu answers");
+        settle(&mut rt);
+        assert_eq!(rt.state.chats[GROUP].muted, i64::MAX);
+    }
+
+    #[test]
+    fn mark_as_read_from_the_menu_reads_the_chat() {
+        let mut rt = runtime(linked());
+        assert_eq!(rt.state.chats[GROUP].unread, 2);
+        chat_menu(&mut rt, GROUP);
+        rt.resolve_popup(Some("read")).expect("the menu answers");
+        settle(&mut rt);
+        assert_eq!(rt.state.chats[GROUP].unread, 0);
+        assert_ne!(
+            rt.state.selected.as_deref(),
+            Some(GROUP),
+            "without opening it"
+        );
+        assert!(
+            chat_menu(&mut rt, GROUP).find("read").is_none(),
+            "a read chat offers nothing to read"
+        );
+    }
+
+    #[test]
+    fn a_pin_is_kept_in_the_log_and_merged_by_an_alias() {
+        use crate::sample::MOR;
+        let pin = Update::Pin {
+            id: MOR.into(),
+            at: 42,
+        };
+        let line = serde_json::to_string(&pin).expect("it serializes");
+        let back: Update = serde_json::from_str(&line).expect("it reads back");
+        assert!(matches!(back, Update::Pin { at: 42, .. }));
+
+        let hidden = "123456789@lid";
+        let mut state = linked();
+        state.apply_all([
+            Update::Message {
+                chat: hidden.into(),
+                message: incoming("h1", "Hej", 1),
+            },
+            Update::Pin {
+                id: hidden.into(),
+                at: 7,
+            },
+            Update::Alias {
+                from: hidden.into(),
+                to: MOR.into(),
+            },
+        ]);
+        assert_eq!(state.chats[MOR].pinned, 7, "the pin follows the person");
+        state.reset();
+        assert_eq!(state.pinned_count(), 0);
+    }
+
+    #[test]
+    fn an_archived_chat_leaves_the_list_and_waits_in_the_archive() {
+        use crate::sample::MADS;
+        let mut rt = runtime(linked());
+        assert!(
+            rt.find("archived").is_none(),
+            "nothing archived, no archive row"
+        );
+        let menu = chat_menu(&mut rt, MADS);
+        assert!(menu.find("unarchive").is_none());
+        rt.resolve_popup(Some("archive")).expect("the menu answers");
+        settle(&mut rt);
+        assert!(rt.state.chats[MADS].archived);
+        assert!(
+            rt.find(&format!("chat-{MADS}")).is_none(),
+            "out of the list"
+        );
+        assert_eq!(rt.state.archived_count(), 1);
+        assert!(rt.find("archived").is_some(), "the way into the archive");
+
+        tap(&mut rt, "archived");
+        assert!(rt.state.archive_open);
+        let shown: Vec<&str> = rt.state.visible().iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(shown, [MADS], "the archive shows only what is in it");
+        assert!(rt.find("archive-back").is_some());
+        let menu = chat_menu(&mut rt, MADS);
+        assert!(menu.find("pin").is_none(), "an archived chat isn't pinned");
+        rt.resolve_popup(Some("unarchive"))
+            .expect("the menu answers");
+        settle(&mut rt);
+        assert!(!rt.state.chats[MADS].archived);
+        assert!(rt.find("no-chats").is_some(), "the archive is empty now");
+        tap(&mut rt, "archive-back");
+        assert!(!rt.state.archive_open);
+        assert!(
+            rt.find(&format!("chat-{MADS}")).is_some(),
+            "back in the list"
+        );
+        assert!(rt.find("archived").is_none());
+    }
+
+    #[test]
+    fn archiving_a_pinned_chat_unpins_it_and_search_still_finds_it() {
+        use crate::sample::MADS;
+        let mut state = linked();
+        state.pin(MADS, true);
+        state.archive(MADS, true);
+        assert!(state.chats[MADS].archived);
+        assert!(
+            !state.chats[MADS].is_pinned(),
+            "WhatsApp unpins what it archives"
+        );
+        assert!(state.visible().iter().all(|c| c.id != MADS));
+
+        let mut rt = runtime(state);
+        tap(&mut rt, "search");
+        rt.paste("mads");
+        settle(&mut rt);
+        assert_eq!(rt.state.visible().len(), 1);
+        assert!(
+            rt.find(&format!("chat-{MADS}/lines/line2/archived-mark"))
+                .is_some(),
+            "found, and marked as archived"
+        );
+        assert!(
+            rt.find("archived").is_none(),
+            "no archive row while searching"
+        );
+    }
+
+    #[test]
+    fn a_new_message_brings_a_chat_out_of_the_archive_only_when_the_account_says_so() {
+        use crate::sample::{MADS, MOR};
+        let mut state = linked();
+        let now = state.clock.now;
+        state.archive(MADS, true);
+        state.archive(MOR, true);
+        state.apply(Update::Mute {
+            id: MOR.into(),
+            until: i64::MAX,
+        });
+        let arrive = |state: &mut State, chat: &str, id: &str| {
+            state.apply(Update::Message {
+                chat: chat.into(),
+                message: incoming(id, "Hej", now),
+            })
+        };
+
+        // WhatsApp's "keep chats archived".
+        arrive(&mut state, MADS, "x1");
+        assert!(state.chats[MADS].archived);
+
+        state.apply(Update::Unarchiving { on: true });
+        arrive(&mut state, MOR, "x2");
+        assert!(state.chats[MOR].archived, "a muted chat stays archived");
+        arrive(&mut state, MADS, "x3");
+        assert!(!state.chats[MADS].archived, "news brings it back");
+    }
+
+    #[test]
+    fn the_archive_survives_a_relaunch_follows_an_alias_and_goes_with_a_logout() {
+        use crate::sample::MOR;
+        let line = serde_json::to_string(&Update::Archive {
+            id: MOR.into(),
+            archived: true,
+        })
+        .expect("it serializes");
+        let back: Update = serde_json::from_str(&line).expect("it reads back");
+        assert!(matches!(back, Update::Archive { archived: true, .. }));
+
+        let mut state = linked();
+        state.archive(MOR, true);
+        state.apply(Update::Unarchiving { on: true });
+        let mut relaunched = State::new();
+        relaunched.restore(state.snapshot());
+        assert!(relaunched.chats[MOR].archived);
+        assert!(relaunched.unarchiving);
+        assert_eq!(relaunched.visible().len(), state.visible().len());
+
+        let hidden = "987654321@lid";
+        let mut state = linked();
+        state.apply_all([
+            Update::Message {
+                chat: hidden.into(),
+                message: incoming("h1", "Hej", 1),
+            },
+            Update::Archive {
+                id: hidden.into(),
+                archived: true,
+            },
+            Update::Alias {
+                from: hidden.into(),
+                to: MOR.into(),
+            },
+        ]);
+        assert!(state.chats[MOR].archived, "the archive follows the person");
+        state.archive_open = true;
+        state.reset();
+        assert!(!state.archive_open && !state.unarchiving);
+        assert_eq!(state.archived_count(), 0);
+    }
+
     #[test]
     fn media_and_profile_pictures_survive_a_relaunch() {
         use crate::model::Media;

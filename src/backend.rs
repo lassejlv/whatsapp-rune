@@ -101,6 +101,21 @@ pub enum Command {
         chat: String,
         messages: Vec<(String, Option<String>)>,
     },
+    /// Pin a chat at this Unix second, or unpin it (0).
+    Pin {
+        chat: String,
+        at: i64,
+    },
+    /// Archive a chat, or bring it back.
+    Archive {
+        chat: String,
+        archived: bool,
+    },
+    /// Mute a chat until this Unix second (`i64::MAX` for always), or unmute it (0).
+    Mute {
+        chat: String,
+        until: i64,
+    },
     /// Show the account as online, or stop.
     Presence {
         available: bool,
@@ -712,6 +727,66 @@ async fn carry_out(
                         client.mark_as_read(&to, sender.as_ref(), &ids),
                     )
                     .await;
+                }
+            }
+            Command::Pin { chat, at } => {
+                // The UI already shows it; the log has to agree after a relaunch.
+                store.append(vec![Update::Pin {
+                    id: chat.clone(),
+                    at,
+                }]);
+                let Some(to) = shared.wire(&chat) else {
+                    continue;
+                };
+                let actions = client.chat_actions();
+                let done = if at != 0 {
+                    timeout(SEND_TIMEOUT, actions.pin_chat(&to)).await
+                } else {
+                    timeout(SEND_TIMEOUT, actions.unpin_chat(&to)).await
+                };
+                if !matches!(done, Ok(Ok(()))) {
+                    note("pin failed");
+                }
+            }
+            Command::Archive { chat, archived } => {
+                store.append(vec![Update::Archive {
+                    id: chat.clone(),
+                    archived,
+                }]);
+                let Some(to) = shared.wire(&chat) else {
+                    continue;
+                };
+                // No message range: WhatsApp takes that as safe from a device that may not
+                // have every message of the chat.
+                let actions = client.chat_actions();
+                let done = if archived {
+                    timeout(SEND_TIMEOUT, actions.archive_chat(&to, None)).await
+                } else {
+                    timeout(SEND_TIMEOUT, actions.unarchive_chat(&to, None)).await
+                };
+                if !matches!(done, Ok(Ok(()))) {
+                    note("archive failed");
+                }
+            }
+            Command::Mute { chat, until } => {
+                store.append(vec![Update::Mute {
+                    id: chat.clone(),
+                    until,
+                }]);
+                let Some(to) = shared.wire(&chat) else {
+                    continue;
+                };
+                let actions = client.chat_actions();
+                let done = match until {
+                    0 => timeout(SEND_TIMEOUT, actions.unmute_chat(&to)).await,
+                    i64::MAX => timeout(SEND_TIMEOUT, actions.mute_chat(&to)).await,
+                    until => {
+                        let ms = until.saturating_mul(1000);
+                        timeout(SEND_TIMEOUT, actions.mute_chat_until(&to, ms)).await
+                    }
+                };
+                if !matches!(done, Ok(Ok(()))) {
+                    note("mute failed");
                 }
             }
             Command::Presence { available } => {
@@ -1657,6 +1732,25 @@ impl Session {
                 };
                 self.emit(vec![Update::Mute { id, until }]);
             }
+            Event::ArchiveUpdate(archive) => {
+                let id = self.chat(&archive.jid, None).await;
+                let archived = archive.action.archived == Some(true);
+                self.emit(vec![Update::Archive { id, archived }]);
+            }
+            Event::UnarchiveChatsSettingUpdate(setting) => {
+                self.emit(vec![Update::Unarchiving {
+                    on: setting.unarchive_chats,
+                }]);
+            }
+            Event::PinUpdate(pin) => {
+                let id = self.chat(&pin.jid, None).await;
+                let at = if pin.action.pinned == Some(true) {
+                    pinned_at(pin.action_timestamp.map(|t| t.as_secs()))
+                } else {
+                    0
+                };
+                self.emit(vec![Update::Pin { id, at }]);
+            }
             Event::PictureUpdate(picture) => {
                 let chat = self.chat(&picture.jid, None).await;
                 self.want(chat, true);
@@ -2069,6 +2163,18 @@ impl Session {
                     until: muted_until(end as i64),
                 });
             }
+            if let Some(at) = conversation.pinned.filter(|at| *at != 0) {
+                updates.push(Update::Pin {
+                    id: chat.clone(),
+                    at: i64::from(at),
+                });
+            }
+            if conversation.archived == Some(true) {
+                updates.push(Update::Archive {
+                    id: chat.clone(),
+                    archived: true,
+                });
+            }
             if !messages.is_empty() {
                 chats.push((messages.last().map_or(0, |m| m.ts), chat.clone()));
                 updates.push(Update::History { chat, messages });
@@ -2103,6 +2209,16 @@ fn muted_until(end: i64) -> i64 {
         100_000_000_000.. => end / 1000,
         _ => end,
     }
+}
+
+/// When a chat was pinned, in Unix seconds, from the time the pin carried; now when it carried
+/// none. Never 0, which means unpinned.
+fn pinned_at(at: Option<i64>) -> i64 {
+    match at {
+        Some(at) if at > 0 => unix_secs(at as u64),
+        _ => now(),
+    }
+    .max(1)
 }
 
 /// Whether an address is a conversation this app shows: a person or a group, not a status
