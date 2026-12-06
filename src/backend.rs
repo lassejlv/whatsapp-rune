@@ -598,7 +598,7 @@ async fn carry_out(
                     who: ME.to_owned(),
                     emoji: emoji.clone(),
                 }]);
-                let Ok(to) = chat.parse::<Jid>() else {
+                let Some(to) = address(&chat) else {
                     continue;
                 };
                 let mut key = wa::MessageKey::default();
@@ -619,7 +619,7 @@ async fn carry_out(
                     from_me: Some(true),
                     sender: None,
                 }]);
-                let Some(to) = shared.wire(&chat) else {
+                let Some(to) = address(&chat) else {
                     continue;
                 };
                 let body = text_message(&text, None);
@@ -635,7 +635,7 @@ async fn carry_out(
                     from_me: Some(true),
                     sender: None,
                 }]);
-                let Some(to) = shared.wire(&chat) else {
+                let Some(to) = address(&chat) else {
                     continue;
                 };
                 let revoke = client.revoke_message_raw(to, id, RevokeType::Sender);
@@ -684,6 +684,15 @@ async fn carry_out(
     }
 }
 
+/// Where a message, and an edit, deletion or reaction of one, is sent: the chat's own
+/// address, as the app names it. Edits and deletions name their message by this address
+/// (the raw calls put it in the message key), so it has to be the one the message went to.
+/// [`Shared::wire`] is for answering what arrived: it can give a hidden address the
+/// contact wrote from, which is not where this app's messages went.
+fn address(chat: &str) -> Option<Jid> {
+    chat.parse().ok()
+}
+
 /// Removes a temporary pasted image once its uploaded copy is kept in the media folder.
 fn remove_pasted(media_dir: &Path, path: &Path) {
     if path.parent() == Some(media_dir)
@@ -704,7 +713,7 @@ async fn deliver(
     chat: &str,
     message: &Message,
 ) -> Option<(String, Option<Media>)> {
-    let to: Jid = chat.parse().ok()?;
+    let to = address(chat)?;
     let mut context = message
         .quote
         .as_ref()
