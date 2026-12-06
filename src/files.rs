@@ -27,8 +27,9 @@ pub struct Outgoing {
     pub thumb: Option<Vec<u8>>,
 }
 
-/// Reads the file at `path` as a message of `kind`. A photo that is rotated by its metadata,
-/// larger than [`LONGEST`] or neither JPEG nor PNG is drawn again as a JPEG.
+/// Reads the file at `path` as a message of `kind`. A photo is drawn again as a JPEG, which
+/// leaves its metadata behind, unless it is an upright PNG no larger than [`LONGEST`]; that one
+/// goes as it is, less its metadata chunks.
 pub fn outgoing(path: &Path, kind: Kind) -> Option<Outgoing> {
     let bytes = std::fs::read(path).ok()?;
     let ext = extension_of(path);
@@ -61,19 +62,16 @@ fn photo(original: &[u8]) -> Option<Outgoing> {
         return None;
     }
     let thumb = jpeg(&fit(&picture, THUMB), 60);
+    // Only a PNG goes as it is, and then without its metadata chunks. A JPEG is always drawn
+    // again, so its EXIF/XMP (location, camera serial) never leaves the machine.
     let as_is = orientation == Orientation::NoTransforms
         && w.max(h) <= LONGEST
-        && matches!(format, ImageFormat::Jpeg | ImageFormat::Png);
-    if as_is {
-        let (mime, ext) = if format == ImageFormat::Png {
-            ("image/png", "png")
-        } else {
-            ("image/jpeg", "jpg")
-        };
+        && format == ImageFormat::Png;
+    if as_is && let Some(bytes) = png_without_metadata(original) {
         return Some(Outgoing {
-            bytes: original.to_vec(),
-            mime: mime.into(),
-            ext: ext.into(),
+            bytes,
+            mime: "image/png".into(),
+            ext: "png".into(),
             w,
             h,
             thumb,
@@ -88,6 +86,29 @@ fn photo(original: &[u8]) -> Option<Outgoing> {
         ext: "jpg".into(),
         thumb,
     })
+}
+
+/// The PNG `original` without the chunks that carry metadata (EXIF, text, time), or `None`
+/// if it isn't a well-formed PNG. Every other chunk is copied byte for byte, CRC included.
+fn png_without_metadata(original: &[u8]) -> Option<Vec<u8>> {
+    const SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
+    const DROPPED: [&[u8; 4]; 5] = [b"eXIf", b"tEXt", b"iTXt", b"zTXt", b"tIME"];
+    let mut rest = original.strip_prefix(SIGNATURE)?;
+    let mut out = Vec::with_capacity(original.len());
+    out.extend_from_slice(SIGNATURE);
+    loop {
+        let len = u32::from_be_bytes(rest.get(..4)?.try_into().ok()?) as usize;
+        let total = len.checked_add(12)?;
+        let chunk = rest.get(..total)?;
+        let kind = &chunk[4..8];
+        if !DROPPED.iter().any(|d| d.as_slice() == kind) {
+            out.extend_from_slice(chunk);
+        }
+        rest = &rest[total..];
+        if kind == b"IEND" {
+            return Some(out);
+        }
+    }
 }
 
 /// The picture no larger than `side` on its longest side, on white where it is see-through.
@@ -207,12 +228,42 @@ mod tests {
     }
 
     #[test]
-    fn a_small_photo_is_sent_as_it_is() {
+    fn a_small_jpeg_is_drawn_again_without_its_metadata() {
         let small = RgbImage::from_pixel(640, 480, image::Rgb([10, 20, 30]));
-        let bytes = jpeg(&small, 80).expect("a jpeg");
-        let out = photo(&bytes).expect("a photo");
-        assert_eq!(out.bytes, bytes);
+        let plain = jpeg(&small, 80).expect("a jpeg");
+        // An APP1 "Exif" segment right after SOI, as a camera writes it.
+        let mut tagged = plain[..2].to_vec();
+        let app1 = b"Exif\0\0secret-gps";
+        tagged.extend_from_slice(&[0xFF, 0xE1]);
+        tagged.extend_from_slice(&((app1.len() + 2) as u16).to_be_bytes());
+        tagged.extend_from_slice(app1);
+        tagged.extend_from_slice(&plain[2..]);
+        let out = photo(&tagged).expect("a photo");
+        assert_ne!(out.bytes, tagged);
+        assert!(!out.bytes.windows(10).any(|w| w == b"secret-gps"));
         assert_eq!((out.w, out.h), (640, 480));
+        assert_eq!((out.mime.as_str(), out.ext.as_str()), ("image/jpeg", "jpg"));
+    }
+
+    #[test]
+    fn a_small_png_is_sent_without_its_metadata_chunks() {
+        let small = RgbImage::from_pixel(64, 48, image::Rgb([10, 20, 30]));
+        let mut plain = Vec::new();
+        small
+            .write_to(&mut Cursor::new(&mut plain), ImageFormat::Png)
+            .expect("a png");
+        // A tEXt chunk right after IHDR (8 signature + 25 IHDR bytes); its CRC isn't checked here.
+        let text = b"tEXtComment\0secret-gps";
+        let mut tagged = plain[..33].to_vec();
+        tagged.extend_from_slice(&((text.len() - 4) as u32).to_be_bytes());
+        tagged.extend_from_slice(text);
+        tagged.extend_from_slice(&[0, 0, 0, 0]);
+        tagged.extend_from_slice(&plain[33..]);
+        assert_eq!(png_without_metadata(&tagged).expect("a png"), plain);
+        let out = photo(&plain).expect("a photo");
+        assert_eq!(out.bytes, plain);
+        assert_eq!((out.w, out.h), (64, 48));
+        assert_eq!(out.mime, "image/png");
     }
 
     #[test]
