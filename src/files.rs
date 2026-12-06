@@ -151,6 +151,72 @@ fn jpeg(picture: &RgbImage, quality: u8) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// Kinds of file that run code, install something or point somewhere else when opened.
+/// Pressing one of these shows it in Finder rather than opening it.
+const RUNNABLE: &[&str] = &[
+    "app",
+    "command",
+    "terminal",
+    "tool",
+    "sh",
+    "bash",
+    "zsh",
+    "csh",
+    "fileloc",
+    "webloc",
+    "inetloc",
+    "url",
+    "scpt",
+    "scptd",
+    "applescript",
+    "workflow",
+    "action",
+    "shortcut",
+    "pkg",
+    "mpkg",
+    "dmg",
+    "jar",
+    "jnlp",
+    "prefpane",
+    "mobileconfig",
+    "osax",
+    "kext",
+    "plugin",
+    "xpc",
+];
+
+/// Whether opening the file at `path` might run something rather than show it.
+pub fn runs_code(path: &Path) -> bool {
+    RUNNABLE.contains(&extension_of(path).as_str())
+}
+
+/// Marks a fetched file as downloaded from the internet (`com.apple.quarantine`), so
+/// Gatekeeper warns before anything in it runs, as it does for a browser download.
+pub fn quarantine(path: &Path) {
+    #[cfg(target_os = "macos")]
+    {
+        use std::process::{Command, Stdio};
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let _ = Command::new("/usr/bin/xattr")
+            .args(["-w", "com.apple.quarantine"])
+            .arg(quarantine_value(now))
+            .arg(path)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = path;
+}
+
+/// The quarantine flag's value: flags, time (hex Unix seconds), the app that fetched it.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn quarantine_value(now: u64) -> String {
+    format!("0081;{now:x};WhatsApp Rune;")
+}
+
 fn extension_of(path: &Path) -> String {
     path.extension()
         .and_then(|e| e.to_str())
@@ -308,6 +374,50 @@ mod tests {
         assert_eq!(out.name.as_deref(), Some("Tegning.png"));
         assert_eq!(out.bytes, b"not really a png");
         assert!(out.thumb.is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn files_that_run_something_are_shown_not_opened() {
+        for name in [
+            "Run me.command",
+            "x.TERMINAL",
+            "a.app",
+            "b.webloc",
+            "c.fileloc",
+            "d.pkg",
+        ] {
+            assert!(runs_code(Path::new(name)), "{name}");
+        }
+        for name in ["Noter.pdf", "photo.jpg", "plain", "archive.zip"] {
+            assert!(!runs_code(Path::new(name)), "{name}");
+        }
+    }
+
+    #[test]
+    fn quarantine_value_names_the_app() {
+        assert_eq!(
+            quarantine_value(0x65a1_b2c3),
+            "0081;65a1b2c3;WhatsApp Rune;"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn fetched_files_get_the_quarantine_flag() {
+        let dir = std::env::temp_dir().join(format!("whatsapp-rune-qtn-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a folder");
+        let file = dir.join("Run me.command");
+        std::fs::write(&file, b"echo hi").expect("a file");
+        quarantine(&file);
+        let read = std::process::Command::new("/usr/bin/xattr")
+            .args(["-p", "com.apple.quarantine"])
+            .arg(&file)
+            .output()
+            .expect("xattr runs");
+        let value = String::from_utf8_lossy(&read.stdout);
+        assert!(value.starts_with("0081;"), "{value}");
+        assert!(value.trim_end().ends_with(";WhatsApp Rune;"), "{value}");
         let _ = std::fs::remove_dir_all(dir);
     }
 }

@@ -982,6 +982,7 @@ async fn fetch(
         tokio::fs::write(shared.folders.media.join(&name), bytes)
             .await
             .ok()?;
+        files::quarantine(&shared.folders.media.join(&name));
         Some(name)
     })
     .await
