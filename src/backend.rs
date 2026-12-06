@@ -11,6 +11,7 @@ use std::time::Duration;
 use rune::AppHandle;
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use tokio::sync::{Notify, Semaphore};
+use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep, sleep_until, timeout};
 use whatsapp_rust::download::{DownloadLimits, DownloadParams};
 use whatsapp_rust::media::{
@@ -354,6 +355,7 @@ async fn connect(
         avatars: avatar_tx,
         typing: typing_tx,
         sending: Mutex::new(None),
+        jobs: Mutex::new(JoinSet::new()),
     });
     let (work_tx, work) = mpsc::unbounded_channel();
     for command in std::mem::take(&mut memory.carried) {
@@ -430,8 +432,15 @@ async fn connect(
     // Once the worker has stopped, what it hadn't finished is settled: a send in flight or
     // still queued is marked failed, so it can be sent again; anything else waits for the
     // next session, unless the account is gone.
-    let [worker, ..] = tasks;
-    let _ = worker.await;
+    for task in tasks {
+        let _ = task.await;
+    }
+    // Nothing the session started outlives it: after a logout, a fetch or a group list
+    // finishing late would write into the emptied folders and the fresh log.
+    let jobs = shared.jobs.lock().map(|mut j| std::mem::take(&mut *j));
+    if let Ok(mut jobs) = jobs {
+        jobs.shutdown().await;
+    }
     let mut failed = Vec::new();
     if let Some((chat, id)) = shared.sending.lock().ok().and_then(|mut s| s.take()) {
         failed.push(Update::Status {
@@ -482,6 +491,8 @@ struct Shared {
     typing: UnboundedSender<Typed>,
     /// The send the worker is carrying out: `(chat, local id)`.
     sending: Mutex<Option<(String, String)>>,
+    /// Work the session started beside the queue: stopped when the session ends.
+    jobs: Mutex<JoinSet<()>>,
 }
 
 /// A chat whose profile picture should be checked; `changed` when WhatsApp said it is new.
@@ -498,6 +509,15 @@ enum Typed {
 }
 
 impl Shared {
+    /// Runs work that belongs to this session, and ends with it.
+    fn spawn(&self, work: impl Future<Output = ()> + Send + 'static) {
+        if let Ok(mut jobs) = self.jobs.lock() {
+            // What has finished is let go, so the set holds only what still runs.
+            while jobs.try_join_next().is_some() {}
+            jobs.spawn(work);
+        }
+    }
+
     fn wire(&self, id: &str) -> Option<Jid> {
         self.wire
             .lock()
@@ -505,6 +525,34 @@ impl Shared {
             .and_then(|w| w.get(id).cloned())
             .or_else(|| id.parse().ok())
     }
+}
+
+/// Runs its closure when dropped, unless defused: work stopped when its session ends still
+/// tells the app it is over.
+struct Settle<F: FnOnce()>(Option<F>);
+
+impl<F: FnOnce()> Settle<F> {
+    fn new(settle: F) -> Self {
+        Settle(Some(settle))
+    }
+
+    fn defuse(mut self) {
+        self.0 = None;
+    }
+}
+
+impl<F: FnOnce()> Drop for Settle<F> {
+    fn drop(&mut self) {
+        if let Some(settle) = self.0.take() {
+            settle();
+        }
+    }
+}
+
+/// Writes a file without leaving the task: a task stopped while writing still finishes
+/// the write before it stops, so nothing lands in a folder after its session ended.
+fn write_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    tokio::task::block_in_place(|| std::fs::write(path, bytes))
 }
 
 fn now() -> i64 {
@@ -598,7 +646,7 @@ async fn carry_out(
                     who: ME.to_owned(),
                     emoji: emoji.clone(),
                 }]);
-                let Ok(to) = chat.parse::<Jid>() else {
+                let Some(to) = address(&chat) else {
                     continue;
                 };
                 let mut key = wa::MessageKey::default();
@@ -619,7 +667,7 @@ async fn carry_out(
                     from_me: Some(true),
                     sender: None,
                 }]);
-                let Some(to) = shared.wire(&chat) else {
+                let Some(to) = address(&chat) else {
                     continue;
                 };
                 let body = text_message(&text, None);
@@ -635,7 +683,7 @@ async fn carry_out(
                     from_me: Some(true),
                     sender: None,
                 }]);
-                let Some(to) = shared.wire(&chat) else {
+                let Some(to) = address(&chat) else {
                     continue;
                 };
                 let revoke = client.revoke_message_raw(to, id, RevokeType::Sender);
@@ -684,6 +732,15 @@ async fn carry_out(
     }
 }
 
+/// Where a message, and an edit, deletion or reaction of one, is sent: the chat's own
+/// address, as the app names it. Edits and deletions name their message by this address
+/// (the raw calls put it in the message key), so it has to be the one the message went to.
+/// [`Shared::wire`] is for answering what arrived: it can give a hidden address the
+/// contact wrote from, which is not where this app's messages went.
+fn address(chat: &str) -> Option<Jid> {
+    chat.parse().ok()
+}
+
 /// Removes a temporary pasted image once its uploaded copy is kept in the media folder.
 fn remove_pasted(media_dir: &Path, path: &Path) {
     if path.parent() == Some(media_dir)
@@ -704,7 +761,7 @@ async fn deliver(
     chat: &str,
     message: &Message,
 ) -> Option<(String, Option<Media>)> {
-    let to: Jid = chat.parse().ok()?;
+    let to = address(chat)?;
     let mut context = message
         .quote
         .as_ref()
@@ -740,7 +797,7 @@ async fn deliver(
             (contacts_message(&message.text, cards, context), None)
         }
         (_, Some(media), _) => {
-            let (wire, media) = attach(client, shared, message, media, context).await?;
+            let (wire, media) = attach(client, shared, chat, message, media, context).await?;
             (wire, Some(media))
         }
         _ => (text_message(&message.text, context), None),
@@ -832,6 +889,7 @@ fn quote_context(client: &Client, shared: &Shared, chat: &str, quote: &Quote) ->
 async fn attach(
     client: &Arc<Client>,
     shared: &Shared,
+    chat: &str,
     message: &Message,
     media: &Media,
     context: Option<wa::ContextInfo>,
@@ -842,6 +900,11 @@ async fn attach(
     } else {
         shared.folders.media.join(path)
     };
+    // Checked before the file is read: one too large to send is never loaded whole.
+    let size = tokio::fs::metadata(&path).await.ok()?.len();
+    if size > LARGEST as u64 {
+        return None;
+    }
     let kind = message.kind;
     let out = tokio::task::spawn_blocking(move || files::outgoing(&path, kind))
         .await
@@ -851,8 +914,8 @@ async fn attach(
     }
     // A copy stays in the media folder, so the message still opens if the original moves.
     // If the copy can't be written, the message keeps pointing at the original.
-    let kept = format!("{}.{}", files::safe(&message.id), out.ext);
-    let kept = match tokio::fs::write(shared.folders.media.join(&kept), &out.bytes).await {
+    let kept = media_name(chat, &message.id, &out.ext);
+    let kept = match write_file(&shared.folders.media.join(&kept), &out.bytes) {
         Ok(()) => Some(kept),
         Err(_) => media.file.clone(),
     };
@@ -943,6 +1006,13 @@ async fn attach(
     Some((wire, stored))
 }
 
+/// What a message's file is called in the media folder. Message ids are only unique within
+/// a chat, so the chat is part of the name. Files saved under the older name (the id alone)
+/// still open: a message keeps the name its file was saved under.
+fn media_name(chat: &str, id: &str, ext: &str) -> String {
+    format!("{}-{}.{ext}", files::safe(chat), files::safe(id))
+}
+
 /// Fetches a message's file and saves it in the media folder.
 async fn fetch(
     client: Arc<Client>,
@@ -951,6 +1021,11 @@ async fn fetch(
     shared: Arc<Shared>,
     (chat, id, kind, media): (String, String, Kind, Media),
 ) {
+    // If this is stopped with its session, the message is shown as not fetched.
+    let failed = {
+        let (handle, chat, id) = (handle.clone(), chat.clone(), id.clone());
+        Settle::new(move || handle.update(move |s, _| s.fetch_failed(&chat, &id)))
+    };
     let _turn = shared.fetches.acquire().await;
     let saved = timeout(FILE_TIMEOUT, async {
         let (key, sha, enc) = (
@@ -972,14 +1047,12 @@ async fn fetch(
             .download(&from, DownloadLimits::default())
             .await
             .ok()?;
-        let name = format!(
-            "{}.{}",
-            files::safe(&id),
-            files::extension(kind, &media.mime, media.name.as_deref())
+        let name = media_name(
+            &chat,
+            &id,
+            &files::extension(kind, &media.mime, media.name.as_deref()),
         );
-        tokio::fs::write(shared.folders.media.join(&name), bytes)
-            .await
-            .ok()?;
+        write_file(&shared.folders.media.join(&name), &bytes).ok()?;
         Some(name)
     })
     .await
@@ -987,6 +1060,7 @@ async fn fetch(
     .flatten();
     match saved {
         Some(name) => {
+            failed.defuse();
             let media = Media {
                 file: Some(name),
                 ..media
@@ -1002,15 +1076,17 @@ async fn fetch(
             );
             handle.update(move |s, tx| s.arrived(&id, tx));
         }
-        None => {
-            note("a file couldn't be fetched");
-            handle.update(move |s, _| s.fetch_failed(&chat, &id));
-        }
+        // Dropping `failed` says so.
+        None => note("a file couldn't be fetched"),
     }
 }
 
 /// Asks whether a phone number is on WhatsApp.
 async fn find(client: Arc<Client>, handle: AppHandle<State>, number: String) {
+    let failed = {
+        let (handle, number) = (handle.clone(), number.clone());
+        Settle::new(move || handle.update(move |s, _| s.find_failed(&number)))
+    };
     let asked = Jid::pn(number.as_str());
     let answer = timeout(
         LOOKUP_TIMEOUT,
@@ -1019,17 +1095,16 @@ async fn find(client: Arc<Client>, handle: AppHandle<State>, number: String) {
             .is_on_whatsapp(std::slice::from_ref(&asked)),
     )
     .await;
-    match answer {
-        Ok(Ok(found)) => {
-            let id = found.into_iter().find(|r| r.is_registered).map(|r| {
-                r.pn_jid
-                    .or_else(|| r.jid.is_pn().then_some(r.jid))
-                    .unwrap_or(asked)
-                    .to_non_ad_string()
-            });
-            handle.update(move |s, _| s.found(&number, id));
-        }
-        _ => handle.update(move |s, _| s.find_failed(&number)),
+    // Otherwise dropping `failed` says so.
+    if let Ok(Ok(found)) = answer {
+        let id = found.into_iter().find(|r| r.is_registered).map(|r| {
+            r.pn_jid
+                .or_else(|| r.jid.is_pn().then_some(r.jid))
+                .unwrap_or(asked)
+                .to_non_ad_string()
+        });
+        failed.defuse();
+        handle.update(move |s, _| s.found(&number, id));
     }
 }
 
@@ -1041,6 +1116,11 @@ async fn earlier(
     shared: Arc<Shared>,
     (chat, id, from_me, ts): (String, String, bool, i64),
 ) {
+    // Let go however this ends, even stopped with its session.
+    let _done = {
+        let chat = chat.clone();
+        Settle::new(move || handle.update(move |s, _| s.earlier_done(&chat, false)))
+    };
     let asked = match shared.wire(&chat) {
         Some(jid) => matches!(
             timeout(
@@ -1055,7 +1135,6 @@ async fn earlier(
     if asked {
         sleep(Duration::from_secs(25)).await;
     }
-    handle.update(move |s, _| s.earlier_done(&chat, false));
 }
 
 /// Tells the other side when this account is typing: said once, repeated while the draft
@@ -1185,7 +1264,7 @@ async fn avatars(
                 .flatten();
                 let name = format!("{}-{}.jpg", files::safe(&want.id), files::safe(&picture.id));
                 match bytes {
-                    Some(bytes) if tokio::fs::write(folder.join(&name), &bytes).await.is_ok() => {
+                    Some(bytes) if write_file(&folder.join(&name), &bytes).is_ok() => {
                         Some(Avatar {
                             file: Some(name),
                             pic: Some(picture.id),
@@ -1306,7 +1385,7 @@ impl Session {
                 media,
             } => {
                 let (store, shared) = (self.store.clone(), self.shared.clone());
-                tokio::spawn(fetch(
+                self.shared.spawn(fetch(
                     client,
                     handle,
                     store,
@@ -1318,7 +1397,7 @@ impl Session {
                 let _ = self.shared.typing.send(Typed::Key(chat));
             }
             Command::Find { number } => {
-                tokio::spawn(find(client, handle, number));
+                self.shared.spawn(find(client, handle, number));
             }
             Command::Earlier {
                 chat,
@@ -1327,7 +1406,8 @@ impl Session {
                 ts,
             } => {
                 let shared = self.shared.clone();
-                tokio::spawn(earlier(client, handle, shared, (chat, id, from_me, ts)));
+                self.shared
+                    .spawn(earlier(client, handle, shared, (chat, id, from_me, ts)));
             }
             Command::Avatar { id } => self.want(id, false),
             Command::Send {
@@ -1530,9 +1610,12 @@ impl Session {
                     .update(move |s, _| s.set_typing(&at, typing.then_some(who), stamp));
                 if typing {
                     let handle = self.handle.clone();
-                    tokio::spawn(async move {
+                    self.shared.spawn(async move {
+                        // Also when stopped with the session, so "typing" doesn't stay up.
+                        let _expire = Settle::new(move || {
+                            handle.update_if(move |s, _| s.typing_expired(&chat, stamp));
+                        });
                         sleep(TYPING_FOR).await;
-                        handle.update_if(move |s, _| s.typing_expired(&chat, stamp));
                     });
                 }
             }
@@ -1657,14 +1740,14 @@ impl Session {
         });
 
         let (client, shared) = (self.client.clone(), self.shared.clone());
-        tokio::spawn(async move {
+        self.shared.spawn(async move {
             show_presence(&client, shared.available.load(Ordering::Relaxed)).await
         });
 
         // Group names aren't in messages; ask for them once per connection.
         let (client, handle, store) =
             (self.client.clone(), self.handle.clone(), self.store.clone());
-        tokio::spawn(async move {
+        self.shared.spawn(async move {
             if let Ok(groups) = client.groups().list_participating().await {
                 let names = groups
                     .into_iter()
@@ -1943,7 +2026,7 @@ impl Session {
                     sender_name: info.push_name.clone().filter(|n| !n.trim().is_empty()),
                     kind,
                     text,
-                    ts: info.message_timestamp.unwrap_or(0) as i64,
+                    ts: unix_secs(info.message_timestamp.unwrap_or(0)),
                     status,
                     media,
                     quote: self.quote(message).await,
@@ -1998,6 +2081,15 @@ impl Session {
             self.want(chat, false);
         }
     }
+}
+
+/// The latest time a message may claim: the end of year 9999. Later ones are garbage, and
+/// would overflow as milliseconds (an earlier-messages request asks in milliseconds).
+const LATEST: u64 = 253_402_300_799;
+
+/// A timestamp from WhatsApp, in Unix seconds, kept to a sane range.
+fn unix_secs(ts: u64) -> i64 {
+    ts.min(LATEST) as i64
 }
 
 /// When a mute ends, in Unix seconds. WhatsApp gives it in seconds or milliseconds, and a
@@ -2248,6 +2340,21 @@ mod tests {
             }) => (kind, text, detail.map(|d| *d)),
             _ => panic!("not a new message"),
         }
+    }
+
+    #[test]
+    fn media_names_differ_between_chats() {
+        let a = media_name("4512@s.whatsapp.net", "3EB0ABC", "jpg");
+        let b = media_name("4513@s.whatsapp.net", "3EB0ABC", "jpg");
+        assert_ne!(a, b);
+        assert_eq!(a, "4512_s_whatsapp_net-3EB0ABC.jpg");
+    }
+
+    #[test]
+    fn a_timestamp_out_of_range_is_clamped() {
+        assert_eq!(unix_secs(1_700_000_000), 1_700_000_000);
+        assert_eq!(unix_secs(u64::MAX), LATEST as i64);
+        assert!(unix_secs(u64::MAX).checked_mul(1000).is_some());
     }
 
     #[test]
