@@ -164,6 +164,40 @@ pub struct Message {
     /// The text was changed after it was sent.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub edited: bool,
+    /// Passed on from another chat.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub forwarded: bool,
+    /// What a location, contact or poll holds beyond its one line of text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<Box<Detail>>,
+}
+
+/// The parts of a location, a contact card or a poll that its text doesn't carry. The text
+/// holds the place's name, the contact's name or the poll's question.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "lowercase")]
+pub enum Detail {
+    Location {
+        lat: f64,
+        lng: f64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        address: Option<String>,
+    },
+    Contacts {
+        cards: Vec<Card>,
+    },
+    Poll {
+        options: Vec<String>,
+        /// How many options one person may pick.
+        choose: u32,
+    },
+}
+
+/// One shared contact: the name shown and its vCard.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Card {
+    pub name: String,
+    pub vcard: String,
 }
 
 /// The name this account goes by where an address is expected (a reaction's author).
@@ -1448,6 +1482,97 @@ impl State {
             && m.kind != Kind::Deleted
             && !matches!(m.status, Status::Pending | Status::Failed)
             && self.clock.now - m.ts < UNSEND_WINDOW
+    }
+
+    /// Whether a message can be passed on to another chat: text, or a file that is here.
+    pub fn can_forward(&self, m: &Message) -> bool {
+        if matches!(m.status, Status::Pending | Status::Failed) {
+            return false;
+        }
+        match (m.kind, m.detail.as_deref()) {
+            (Kind::Text, _) => !m.text.trim().is_empty(),
+            (Kind::Photo | Kind::Video | Kind::Voice | Kind::Audio | Kind::Document, _) => m
+                .media
+                .as_ref()
+                .and_then(|x| self.file_of(x))
+                .is_some_and(|path| path.is_file()),
+            // A sticker goes out again under the keys it came with: nothing is uploaded.
+            (Kind::Sticker, _) => m
+                .media
+                .as_ref()
+                .is_some_and(|x| !x.path.is_empty() && !x.key.is_empty()),
+            (Kind::Location, Some(Detail::Location { .. })) => true,
+            (Kind::Contact, Some(Detail::Contacts { cards })) => !cards.is_empty(),
+            (Kind::Poll, Some(Detail::Poll { options, .. })) => {
+                options.len() >= 2 && !m.text.trim().is_empty()
+            }
+            _ => false,
+        }
+    }
+
+    /// The chats a message can be forwarded to from the open one, latest first.
+    pub fn forward_targets(&self, limit: usize) -> Vec<(ChatId, String)> {
+        self.order
+            .iter()
+            .filter(|id| Some(*id) != self.selected.as_ref())
+            .filter_map(|id| Some((id.clone(), self.chat_name(self.chats.get(id)?))))
+            .take(limit)
+            .collect()
+    }
+
+    /// Sends a copy of a message in the open chat to another chat, marked as forwarded. The
+    /// open chat stays open.
+    pub fn forward(&mut self, id: &str, to: &str) {
+        let Some(m) = self.current().and_then(|c| c.message(id)) else {
+            return;
+        };
+        if !self.can_forward(m) || !self.chats.contains_key(to) {
+            return;
+        }
+        let media = match (m.kind, &m.media) {
+            (Kind::Text | Kind::Location | Kind::Contact | Kind::Poll, _) => None,
+            (Kind::Sticker, media) => media.clone(),
+            (_, Some(media)) => Some(Media {
+                size: media.size,
+                w: media.w,
+                h: media.h,
+                secs: media.secs,
+                mime: media.mime.clone(),
+                name: media.name.clone(),
+                file: self
+                    .file_of(media)
+                    .map(|path| path.to_string_lossy().into_owned()),
+                ..Media::default()
+            }),
+            (_, None) => return,
+        };
+        let (kind, text, detail) = (m.kind, m.text.clone(), m.detail.clone());
+        let ts = self
+            .clock
+            .now
+            .max(self.chats.get(to).map_or(0, Chat::last_ts));
+        let message = Message {
+            id: self.local_id(),
+            from_me: true,
+            kind,
+            text,
+            ts,
+            status: Status::Pending,
+            media,
+            detail,
+            // A poll goes out as a new poll of this account's, as WhatsApp does it.
+            forwarded: kind != Kind::Poll,
+            ..Message::default()
+        };
+        self.apply(Update::Message {
+            chat: to.to_owned(),
+            message: message.clone(),
+        });
+        self.send(Command::Send {
+            chat: to.to_owned(),
+            message,
+            again: false,
+        });
     }
 
     /// Puts a sent message's text in the draft to change it; the draft in progress waits.

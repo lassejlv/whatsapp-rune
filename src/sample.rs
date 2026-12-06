@@ -61,6 +61,11 @@ pub const SCENES: &[Scene] = &[
         s.draft = rune::TextEdit::new("Jeg tager kage og kaffe med");
         s.draft.focused = true;
     }),
+    ("forward", |s| {
+        open(s, ASTRID);
+        s.forward("a7", GROUP);
+        s.select(GROUP);
+    }),
     ("attach", |s| {
         open(s, ASTRID);
         for (name, size, kind) in [

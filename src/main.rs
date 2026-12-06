@@ -532,6 +532,169 @@ mod tests {
     }
 
     #[test]
+    fn forwarding_sends_a_marked_copy_and_keeps_the_chat_open() {
+        let mut state = linked();
+        state.select(ASTRID);
+        let before = state.chats[GROUP].messages.len();
+        let targets = state.forward_targets(12);
+        assert!(
+            targets.iter().all(|(id, _)| id != ASTRID),
+            "not the open chat"
+        );
+        assert!(targets.iter().any(|(id, _)| id == GROUP));
+        state.forward("a7", GROUP);
+        assert_eq!(state.selected.as_deref(), Some(ASTRID));
+        let chat = &state.chats[GROUP];
+        assert_eq!(chat.messages.len(), before + 1);
+        let last = chat.last().expect("the copy");
+        assert!(last.text.starts_with("Jo, og der er elevator"));
+        assert_eq!(
+            (
+                last.from_me,
+                last.forwarded,
+                last.status,
+                last.quote.is_none()
+            ),
+            (true, true, Status::Pending, true)
+        );
+        assert_eq!(state.order[0], GROUP, "the chat it went to moves up");
+        let id = last.id.clone();
+        let mut rt = runtime({
+            let mut relaunched = State::new();
+            relaunched.restore(state.snapshot());
+            relaunched.select(GROUP);
+            relaunched
+        });
+        settle(&mut rt);
+        assert!(
+            rt.find(&format!("msg-{id}/line/stack/bubble/forwarded"))
+                .is_some(),
+            "the copy says it was forwarded"
+        );
+    }
+
+    #[test]
+    fn a_file_is_forwarded_only_once_it_is_here() {
+        use crate::model::Media;
+        let file = std::env::temp_dir().join(format!("wa-forward-{}.pdf", std::process::id()));
+        std::fs::write(&file, b"%PDF-1.4").expect("a file");
+        let mut state = linked();
+        state.select(ASTRID);
+        let doc = |id: &str, file: Option<String>| Message {
+            id: id.into(),
+            kind: Kind::Document,
+            ts: state.clock.now,
+            status: Status::Delivered,
+            media: Some(Media {
+                path: "/v/t62/doc".into(),
+                size: 8,
+                name: Some("Budget.pdf".into()),
+                file,
+                ..Media::default()
+            }),
+            ..Message::default()
+        };
+        let (here, away) = (
+            doc("f1", Some(file.to_string_lossy().into_owned())),
+            doc("f2", None),
+        );
+        state.apply_all([
+            Update::Message {
+                chat: ASTRID.into(),
+                message: here,
+            },
+            Update::Message {
+                chat: ASTRID.into(),
+                message: away,
+            },
+        ]);
+        let can = |s: &State, id: &str| s.can_forward(s.chats[ASTRID].message(id).unwrap());
+        assert!(can(&state, "f1"));
+        assert!(!can(&state, "f2"), "not fetched yet");
+        state.forward("f2", GROUP);
+        state.forward("f1", GROUP);
+        let last = state.chats[GROUP].last().expect("the copy");
+        let media = last.media.as_ref().expect("a file");
+        assert_eq!(
+            (last.kind, media.name.as_deref(), media.path.as_str()),
+            (Kind::Document, Some("Budget.pdf"), ""),
+            "uploaded again, not pointing at the original"
+        );
+        assert_eq!(media.file.as_deref(), Some(file.to_str().unwrap()));
+        let _ = std::fs::remove_file(file);
+    }
+
+    #[test]
+    fn locations_contacts_polls_and_stickers_are_forwarded_with_what_they_hold() {
+        use crate::model::{Card, Detail, Media};
+        let mut state = linked();
+        state.select(ASTRID);
+        let now = state.clock.now;
+        let held = |id: &str, kind, text: &str, detail: Option<Detail>, media| Message {
+            id: id.into(),
+            kind,
+            text: text.into(),
+            ts: now,
+            status: Status::Delivered,
+            detail: detail.map(Box::new),
+            media,
+            ..Message::default()
+        };
+        let place = Detail::Location {
+            lat: 55.68,
+            lng: 12.57,
+            address: None,
+        };
+        let card = Detail::Contacts {
+            cards: vec![Card {
+                name: "Mads Kjær".into(),
+                vcard: "BEGIN:VCARD\nEND:VCARD".into(),
+            }],
+        };
+        let poll = Detail::Poll {
+            options: vec!["Lørdag".into(), "Søndag".into()],
+            choose: 1,
+        };
+        let sticker = Media {
+            path: "/v/sticker".into(),
+            key: "a2V5".into(),
+            ..Media::default()
+        };
+        state.apply_all(
+            [
+                held("p1", Kind::Location, "Broen", Some(place.clone()), None),
+                held("c1", Kind::Contact, "Mads Kjær", Some(card.clone()), None),
+                held("q1", Kind::Poll, "Hvornår?", Some(poll.clone()), None),
+                held("s1", Kind::Sticker, "", None, Some(sticker.clone())),
+                held("old", Kind::Location, "Fra før", None, None),
+            ]
+            .map(|message| Update::Message {
+                chat: ASTRID.into(),
+                message,
+            }),
+        );
+        let can = |s: &State, id: &str| s.can_forward(s.chats[ASTRID].message(id).unwrap());
+        assert!(!can(&state, "old"), "kept before its detail was");
+        for (id, kind, detail, forwarded) in [
+            ("p1", Kind::Location, Some(place), true),
+            ("c1", Kind::Contact, Some(card), true),
+            ("q1", Kind::Poll, Some(poll), false),
+            ("s1", Kind::Sticker, None, true),
+        ] {
+            assert!(can(&state, id), "{id} can be forwarded");
+            state.forward(id, GROUP);
+            let last = state.chats[GROUP].last().expect("the copy");
+            assert_eq!(
+                (last.kind, last.detail.as_deref(), last.forwarded),
+                (kind, detail.as_ref(), forwarded),
+                "{id}"
+            );
+        }
+        let last = state.chats[GROUP].last().expect("the sticker");
+        assert_eq!(last.media.as_ref(), Some(&sticker), "same keys, no upload");
+    }
+
+    #[test]
     fn a_reaction_is_given_and_taken_back() {
         let mut state = linked();
         state.select(ASTRID);
@@ -777,6 +940,8 @@ mod tests {
         assert!(menu.find("reply").is_some());
         assert!(menu.find("copy").is_some());
         assert!(menu.find("react:👍").is_some());
+        assert!(menu.find(&format!("forward:{GROUP}")).is_some());
+        assert!(menu.find(&format!("forward:{ASTRID}")).is_none());
         rt.resolve_popup(Some("reply")).expect("the menu answers");
         settle(&mut rt);
         assert_eq!(rt.state.replying.as_deref(), Some("a9"));

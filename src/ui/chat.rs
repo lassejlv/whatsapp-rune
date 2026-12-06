@@ -345,6 +345,14 @@ fn bubble(s: &State, chat: &Chat, m: &Message, starts: bool, ends: bool, t: &The
                 .truncate(),
         ));
     }
+    if m.forwarded && m.kind != Kind::Deleted {
+        b = b.child(inset(
+            text("Forwarded")
+                .key("forwarded")
+                .font(t.font(12.0, 400.0))
+                .color(t.text_3),
+        ));
+    }
     if let Some(quote) = &m.quote {
         b = b.child(quoted(s, chat, quote, t));
     }
@@ -757,6 +765,9 @@ fn reactions(m: &Message, t: &Theme) -> El {
 }
 
 /// The menu a secondary press on a message opens: what can be done with that message.
+/// How many recent chats the "Forward to" menu offers.
+const FORWARD_TARGETS: usize = 12;
+
 fn menu(s: &mut State, id: &str, at: PointerPress, tx: &mut Tx) {
     let Some(m) = s.current().and_then(|c| c.message(id)) else {
         return;
@@ -782,6 +793,16 @@ fn menu(s: &mut State, id: &str, at: PointerPress, tx: &mut Tx) {
     }
     if editable {
         items = items.item(PopupItem::new("edit", "Edit"));
+    }
+    if s.can_forward(m) {
+        let targets = s.forward_targets(FORWARD_TARGETS);
+        if !targets.is_empty() {
+            let mut to = PopupMenu::new();
+            for (chat, name) in targets {
+                to = to.item(PopupItem::new(format!("forward:{chat}"), name));
+            }
+            items = items.submenu("Forward to", to);
+        }
     }
     if !m.text.is_empty() {
         items = items.item(PopupItem::new("copy", "Copy"));
@@ -838,6 +859,8 @@ fn menu(s: &mut State, id: &str, at: PointerPress, tx: &mut Tx) {
             Some(pick) => {
                 if let Some(emoji) = pick.strip_prefix("react:") {
                     s.react(&id, emoji);
+                } else if let Some(to) = pick.strip_prefix("forward:") {
+                    s.forward(&id, to);
                 }
             }
             None => {}

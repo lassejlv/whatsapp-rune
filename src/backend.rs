@@ -33,7 +33,9 @@ use whatsapp_rust::{
 };
 
 use crate::files;
-use crate::model::{Avatar, Kind, Link, ME, Media, Message, Quote, State, Status, Update};
+use crate::model::{
+    Avatar, Card, Detail, Kind, Link, ME, Media, Message, Quote, State, Status, Update,
+};
 use crate::pictures::{from_base64, to_base64};
 use crate::qr;
 use crate::store::{self, Store};
@@ -665,19 +667,98 @@ async fn deliver(
     message: &Message,
 ) -> Option<(String, Option<Media>)> {
     let to: Jid = chat.parse().ok()?;
-    let context = message
+    let mut context = message
         .quote
         .as_ref()
         .map(|quote| quote_context(client, shared, chat, quote));
-    let (wire, media) = match &message.media {
-        Some(media) => {
+    if message.forwarded {
+        let context = context.get_or_insert_with(wa::ContextInfo::default);
+        context.is_forwarded = Some(true);
+        context.forwarding_score = Some(1);
+    }
+    let (wire, media) = match (message.kind, &message.media, message.detail.as_deref()) {
+        // A poll is always a new one: it needs its own secret for the votes.
+        (Kind::Poll, _, Some(Detail::Poll { options, choose })) => {
+            let created = client
+                .polls()
+                .create(to, &message.text, options, *choose)
+                .await
+                .ok()?;
+            return Some((created.send_result().message_id.to_string(), None));
+        }
+        (Kind::Sticker, Some(media), _) => (sticker_message(media, context)?, None),
+        (Kind::Location, _, Some(Detail::Location { lat, lng, address })) => {
+            let mut location = wa::message::LocationMessage::default();
+            location.degrees_latitude = Some(*lat);
+            location.degrees_longitude = Some(*lng);
+            location.name = Some(message.text.clone()).filter(|n| !n.is_empty());
+            location.address = address.clone();
+            location.context_info = context.map(MessageField::some).unwrap_or_default();
+            let mut wire = wa::Message::default();
+            wire.location_message = MessageField::some(location);
+            (wire, None)
+        }
+        (Kind::Contact, _, Some(Detail::Contacts { cards })) => {
+            (contacts_message(&message.text, cards, context), None)
+        }
+        (_, Some(media), _) => {
             let (wire, media) = attach(client, shared, message, media, context).await?;
             (wire, Some(media))
         }
-        None => (text_message(&message.text, context), None),
+        _ => (text_message(&message.text, context), None),
     };
     let sent = client.send_message(to, wire).await.ok()?;
     Some((sent.message_id.to_string(), media))
+}
+
+/// A sticker sent again under the keys it already has on WhatsApp's servers.
+fn sticker_message(media: &Media, context: Option<wa::ContextInfo>) -> Option<wa::Message> {
+    let mut sticker = wa::message::StickerMessage::default();
+    sticker.direct_path = Some(media.path.clone());
+    sticker.media_key = Some(from_base64(&media.key)?);
+    sticker.file_sha256 = Some(from_base64(&media.sha)?);
+    sticker.file_enc_sha256 = Some(from_base64(&media.enc)?);
+    sticker.file_length = Some(media.size);
+    sticker.mimetype = Some(media.mime.clone()).filter(|m| !m.is_empty());
+    sticker.width = Some(media.w).filter(|w| *w > 0);
+    sticker.height = Some(media.h).filter(|h| *h > 0);
+    sticker.context_info = context.map(MessageField::some).unwrap_or_default();
+    let mut wire = wa::Message::default();
+    wire.sticker_message = MessageField::some(sticker);
+    Some(wire)
+}
+
+/// One contact card, or several under one name.
+fn contacts_message(name: &str, cards: &[Card], context: Option<wa::ContextInfo>) -> wa::Message {
+    let card = |c: &Card| {
+        let mut contact = wa::message::ContactMessage::default();
+        contact.display_name = Some(c.name.clone());
+        contact.vcard = Some(c.vcard.clone());
+        contact
+    };
+    let mut wire = wa::Message::default();
+    match cards {
+        [one] => {
+            let mut contact = card(one);
+            contact.context_info = context.map(MessageField::some).unwrap_or_default();
+            wire.contact_message = MessageField::some(contact);
+        }
+        many => {
+            let mut contacts = wa::message::ContactsArrayMessage::default();
+            contacts.display_name = Some(name.to_owned());
+            contacts.contacts = many.iter().map(card).collect();
+            contacts.context_info = context.map(MessageField::some).unwrap_or_default();
+            wire.contacts_array_message = MessageField::some(contacts);
+        }
+    }
+    wire
+}
+
+/// Whether a message arrived marked as passed on from another chat.
+fn forwarded(message: &wa::Message) -> bool {
+    message
+        .context_info()
+        .is_some_and(|c| c.is_forwarded == Some(true))
 }
 
 fn text_message(text: &str, context: Option<wa::ContextInfo>) -> wa::Message {
@@ -753,7 +834,7 @@ async fn attach(
         mime: out.mime.clone(),
         w: out.w,
         h: out.h,
-        secs: 0,
+        secs: media.secs,
         name: media.name.clone(),
         thumb: out.thumb.as_deref().map(to_base64),
         file: Some(kept),
@@ -790,7 +871,12 @@ async fn attach(
             video_message(upload, options)
         }
         Kind::Voice | Kind::Audio => {
-            let mut options = AudioOptions::default().with_mimetype(out.mime);
+            let mut options = AudioOptions::default()
+                .with_mimetype(out.mime)
+                .with_ptt(kind == Kind::Voice);
+            if media.secs > 0 {
+                options = options.with_duration_seconds(media.secs);
+            }
             if let Some(context) = context {
                 options = options.with_context_info(context);
             }
@@ -1139,11 +1225,14 @@ struct Session {
 }
 
 /// What a protocol message means for a chat.
+// One lives only while a message is read, so the big variant costs nothing worth boxing.
+#[allow(clippy::large_enum_variant)]
 enum Content {
     New {
         kind: Kind,
         text: String,
         media: Option<Media>,
+        detail: Option<Box<Detail>>,
     },
     Edit {
         id: String,
@@ -1575,7 +1664,12 @@ impl Session {
             }
         }
         out.push(match content {
-            Content::New { kind, text, media } => {
+            Content::New {
+                kind,
+                text,
+                media,
+                detail,
+            } => {
                 self.want(chat.clone(), false);
                 Update::Message {
                     chat,
@@ -1596,6 +1690,8 @@ impl Session {
                         quote: self.quote(message).await,
                         reactions: Vec::new(),
                         edited: false,
+                        forwarded: forwarded(message),
+                        detail,
                     },
                 }
             }
@@ -1622,7 +1718,9 @@ impl Session {
         let context = message.context_info()?;
         let id = context.stanza_id.clone()?;
         let (kind, text) = match context.quoted_message.as_option().and_then(content) {
-            Some(Content::New { kind, text, media }) => {
+            Some(Content::New {
+                kind, text, media, ..
+            }) => {
                 let name = media.and_then(|m| m.name);
                 (
                     kind,
@@ -1713,8 +1811,15 @@ impl Session {
                 else {
                     continue;
                 };
-                let (Some(id), Some(Content::New { kind, text, media })) =
-                    (key.id.clone(), content(message))
+                let (
+                    Some(id),
+                    Some(Content::New {
+                        kind,
+                        text,
+                        media,
+                        detail,
+                    }),
+                ) = (key.id.clone(), content(message))
                 else {
                     continue;
                 };
@@ -1764,6 +1869,8 @@ impl Session {
                     quote: self.quote(message).await,
                     reactions,
                     edited: false,
+                    forwarded: forwarded(message),
+                    detail,
                 });
             }
 
@@ -1885,6 +1992,7 @@ fn content(message: &wa::Message) -> Option<Content> {
             kind,
             text,
             media: None,
+            detail: None,
         })
     };
     let with = |kind: Kind, text: String, media: Media| {
@@ -1892,6 +2000,15 @@ fn content(message: &wa::Message) -> Option<Content> {
             kind,
             text,
             media: Some(media),
+            detail: None,
+        })
+    };
+    let detailed = |kind: Kind, text: String, detail: Detail| {
+        Some(Content::New {
+            kind,
+            text,
+            media: None,
+            detail: Some(Box::new(detail)),
         })
     };
     if let Some(text) = m.text_content() {
@@ -1956,16 +2073,44 @@ fn content(message: &wa::Message) -> Option<Content> {
         return new(Kind::Sticker, String::new());
     }
     if let Some(location) = m.location_message.as_option() {
-        return new(Kind::Location, some(&location.name));
+        let name = some(&location.name);
+        return match (location.degrees_latitude, location.degrees_longitude) {
+            (Some(lat), Some(lng)) if location.is_live != Some(true) => detailed(
+                Kind::Location,
+                name,
+                Detail::Location {
+                    lat,
+                    lng,
+                    address: location.address.clone().filter(|a| !a.trim().is_empty()),
+                },
+            ),
+            _ => new(Kind::Location, name),
+        };
     }
     if m.live_location_message.is_set() {
         return new(Kind::Location, String::new());
     }
+    let card = |c: &wa::message::ContactMessage| {
+        Some(Card {
+            name: some(&c.display_name),
+            vcard: c.vcard.clone().filter(|v| !v.trim().is_empty())?,
+        })
+    };
     if let Some(contact) = m.contact_message.as_option() {
-        return new(Kind::Contact, some(&contact.display_name));
+        let name = some(&contact.display_name);
+        return match card(contact) {
+            Some(card) => detailed(Kind::Contact, name, Detail::Contacts { cards: vec![card] }),
+            None => new(Kind::Contact, name),
+        };
     }
     if let Some(contacts) = m.contacts_array_message.as_option() {
-        return new(Kind::Contact, some(&contacts.display_name));
+        let cards: Vec<Card> = contacts.contacts.iter().filter_map(card).collect();
+        let name = some(&contacts.display_name);
+        return if cards.is_empty() {
+            new(Kind::Contact, name)
+        } else {
+            detailed(Kind::Contact, name, Detail::Contacts { cards })
+        };
     }
     let poll = [
         &m.poll_creation_message,
@@ -1975,7 +2120,21 @@ fn content(message: &wa::Message) -> Option<Content> {
     .into_iter()
     .find_map(|p| p.as_option());
     if let Some(poll) = poll {
-        return new(Kind::Poll, some(&poll.name));
+        let options: Vec<String> = poll
+            .options
+            .iter()
+            .filter_map(|o| o.option_name.clone())
+            .collect();
+        // Zero means any number of them.
+        let choose = match poll.selectable_options_count.unwrap_or(0) {
+            0 => options.len() as u32,
+            n => n.min(options.len() as u32),
+        };
+        return detailed(
+            Kind::Poll,
+            some(&poll.name),
+            Detail::Poll { options, choose },
+        );
     }
     if m.call.is_set() || m.call_log_messsage.is_set() || m.scheduled_call_creation_message.is_set()
     {
@@ -1994,5 +2153,120 @@ fn content(message: &wa::Message) -> Option<Content> {
         kind: Kind::Other,
         text: String::new(),
         media: None,
+        detail: None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn detail_of(message: &wa::Message) -> (Kind, String, Option<Detail>) {
+        match content(message) {
+            Some(Content::New {
+                kind, text, detail, ..
+            }) => (kind, text, detail.map(|d| *d)),
+            _ => panic!("not a new message"),
+        }
+    }
+
+    #[test]
+    fn a_location_keeps_where_it_is() {
+        let mut location = wa::message::LocationMessage::default();
+        location.degrees_latitude = Some(55.68);
+        location.degrees_longitude = Some(12.57);
+        location.name = Some("Dronning Louises Bro".into());
+        location.address = Some("København K".into());
+        let mut wire = wa::Message::default();
+        wire.location_message = MessageField::some(location);
+        assert_eq!(
+            detail_of(&wire),
+            (
+                Kind::Location,
+                "Dronning Louises Bro".into(),
+                Some(Detail::Location {
+                    lat: 55.68,
+                    lng: 12.57,
+                    address: Some("København K".into()),
+                })
+            )
+        );
+    }
+
+    #[test]
+    fn contacts_keep_their_cards_both_ways() {
+        let cards = vec![
+            Card {
+                name: "Mads Kjær".into(),
+                vcard: "BEGIN:VCARD\nFN:Mads Kjær\nEND:VCARD".into(),
+            },
+            Card {
+                name: "Freja Lund".into(),
+                vcard: "BEGIN:VCARD\nFN:Freja Lund\nEND:VCARD".into(),
+            },
+        ];
+        let one = contacts_message("Mads Kjær", &cards[..1], None);
+        assert!(one.contact_message.is_set());
+        assert_eq!(
+            detail_of(&one).2,
+            Some(Detail::Contacts {
+                cards: cards[..1].to_vec()
+            })
+        );
+        let two = contacts_message("2 contacts", &cards, None);
+        assert!(two.contacts_array_message.is_set());
+        assert_eq!(
+            detail_of(&two),
+            (
+                Kind::Contact,
+                "2 contacts".into(),
+                Some(Detail::Contacts { cards })
+            )
+        );
+    }
+
+    #[test]
+    fn a_poll_keeps_its_options_and_how_many_to_pick() {
+        let mut poll = wa::message::PollCreationMessage::default();
+        poll.name = Some("Hvornår?".into());
+        for name in ["Lørdag", "Søndag", "Begge"] {
+            let mut option = wa::message::poll_creation_message::Option::default();
+            option.option_name = Some(name.into());
+            poll.options.push(option);
+        }
+        poll.selectable_options_count = Some(0);
+        let mut wire = wa::Message::default();
+        wire.poll_creation_message_v3 = MessageField::some(poll);
+        assert_eq!(
+            detail_of(&wire),
+            (
+                Kind::Poll,
+                "Hvornår?".into(),
+                Some(Detail::Poll {
+                    options: vec!["Lørdag".into(), "Søndag".into(), "Begge".into()],
+                    choose: 3,
+                })
+            )
+        );
+    }
+
+    #[test]
+    fn a_sticker_goes_out_under_its_own_keys() {
+        let media = Media {
+            path: "/v/t62.15575-24/sticker".into(),
+            key: to_base64(&[1; 32]),
+            sha: to_base64(&[2; 32]),
+            enc: to_base64(&[3; 32]),
+            size: 18_000,
+            mime: "image/webp".into(),
+            w: 512,
+            h: 512,
+            ..Media::default()
+        };
+        let wire = sticker_message(&media, None).expect("a sticker");
+        let sticker = wire.sticker_message.as_option().expect("set");
+        assert_eq!(sticker.direct_path.as_deref(), Some(media.path.as_str()));
+        assert_eq!(sticker.media_key.as_deref(), Some(&[1u8; 32][..]));
+        assert_eq!((sticker.width, sticker.height), (Some(512), Some(512)));
+    }
 }
