@@ -367,6 +367,11 @@ pub enum Update {
         id: ChatId,
         until: i64,
     },
+    /// A chat was pinned at this Unix second, or unpinned (0).
+    Pin {
+        id: ChatId,
+        at: i64,
+    },
     /// A chat's profile picture: a file in the app's avatar folder, or none.
     Avatar {
         id: String,
@@ -430,6 +435,9 @@ const RECENT: i64 = 120;
 /// How many receipts for messages not seen yet are kept, waiting for [`Update::Sent`].
 const RECEIPTS_KEPT: usize = 256;
 
+/// How many chats WhatsApp lets an account pin.
+pub const MAX_PINNED: usize = 3;
+
 /// The prefix of temporary files written from pasted clipboard images.
 pub const PASTED_PREFIX: &str = "pasted-";
 
@@ -471,6 +479,8 @@ pub struct Chat {
     pub complete: bool,
     /// Muted until this Unix second; 0 when it isn't.
     pub muted: i64,
+    /// Pinned at this Unix second; 0 when it isn't. Pinned chats lead the list.
+    pub pinned: i64,
 }
 
 impl Chat {
@@ -486,6 +496,7 @@ impl Chat {
             revision: 0,
             complete: false,
             muted: 0,
+            pinned: 0,
         }
     }
 
@@ -495,6 +506,10 @@ impl Chat {
 
     pub fn is_muted(&self, now: i64) -> bool {
         self.muted > now
+    }
+
+    pub fn is_pinned(&self) -> bool {
+        self.pinned != 0
     }
 
     pub fn last(&self) -> Option<&Message> {
@@ -1026,6 +1041,10 @@ impl State {
                 let id = self.canon(id);
                 self.chat(&id).muted = until;
             }
+            Update::Pin { id, at } => {
+                let id = self.canon(id);
+                self.chat(&id).pinned = at;
+            }
             Update::Edited {
                 chat,
                 id,
@@ -1180,6 +1199,9 @@ impl State {
             if chat.muted == 0 {
                 chat.muted = old.muted;
             }
+            if chat.pinned == 0 {
+                chat.pinned = old.pinned;
+            }
             chat.revision += 1;
             if chat.name.is_none() {
                 chat.name = old.name;
@@ -1245,14 +1267,19 @@ impl State {
     }
 
     fn sort(&mut self) {
-        let mut order: Vec<(i64, &ChatId)> = self
+        // Pinned chats first, the latest pinned on top; then the rest, latest message first.
+        let mut order: Vec<(i64, i64, &ChatId)> = self
             .chats
             .values()
             .filter(|c| !c.messages.is_empty())
-            .map(|c| (c.last_ts(), &c.id))
+            .map(|c| (c.pinned, c.last_ts(), &c.id))
             .collect();
-        order.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(b.1)));
-        self.order = order.into_iter().map(|(_, id)| id.clone()).collect();
+        order.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| b.1.cmp(&a.1))
+                .then_with(|| a.2.cmp(b.2))
+        });
+        self.order = order.into_iter().map(|(_, _, id)| id.clone()).collect();
     }
 
     /// The name shown for a chat: its own, the person's, or their number.
@@ -1397,6 +1424,51 @@ impl State {
     /// Clears a chat's unread count and tells the senders.
     pub fn mark_read(&mut self, id: &str) {
         self.read(id, false);
+    }
+
+    /// How many chats are pinned.
+    pub fn pinned_count(&self) -> usize {
+        self.chats.values().filter(|c| c.is_pinned()).count()
+    }
+
+    /// Whether another chat may be pinned: WhatsApp allows [`MAX_PINNED`].
+    pub fn can_pin(&self) -> bool {
+        self.pinned_count() < MAX_PINNED
+    }
+
+    /// Pins a chat to the top of the list, or unpins it. Shown at once; the connection
+    /// logs it and tells the other devices.
+    pub fn pin(&mut self, id: &str, pinned: bool) {
+        let Some(chat) = self.chats.get(id) else {
+            return;
+        };
+        if chat.is_pinned() == pinned || (pinned && !self.can_pin()) {
+            return;
+        }
+        let at = if pinned { self.clock.now.max(1) } else { 0 };
+        self.apply(Update::Pin {
+            id: id.to_owned(),
+            at,
+        });
+        self.send(Command::Pin {
+            chat: id.to_owned(),
+            at,
+        });
+    }
+
+    /// Mutes a chat until this Unix second (`i64::MAX` for always), or unmutes it (0).
+    pub fn mute(&mut self, id: &str, until: i64) {
+        if !self.chats.contains_key(id) {
+            return;
+        }
+        self.apply(Update::Mute {
+            id: id.to_owned(),
+            until,
+        });
+        self.send(Command::Mute {
+            chat: id.to_owned(),
+            until,
+        });
     }
 
     /// [`State::mark_read`], also from a window in the background when `anyway`: answering
@@ -2206,6 +2278,12 @@ impl State {
                 out.push(Update::Mute {
                     id: chat.id.clone(),
                     until: chat.muted,
+                });
+            }
+            if chat.pinned != 0 {
+                out.push(Update::Pin {
+                    id: chat.id.clone(),
+                    at: chat.pinned,
                 });
             }
         }
