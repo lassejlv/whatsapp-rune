@@ -62,11 +62,17 @@ impl Store {
                         }
                         Op::Rewrite(updates) => {
                             // Written beside the log and renamed over it, so a crash leaves one whole file.
+                            // It reaches the disk before the rename, or a crash could leave
+                            // an empty log under the old name.
                             let tmp = dir.join(format!("{LOG}.tmp"));
-                            let written = File::create(&tmp)
-                                .map(BufWriter::new)
-                                .and_then(|mut out| write_all(&mut out, &updates));
+                            let written = File::create(&tmp).and_then(|file| {
+                                let mut out = BufWriter::new(file);
+                                write_all(&mut out, &updates)?;
+                                out.into_inner().map_err(|e| e.into_error())?.sync_all()
+                            });
                             if written.is_ok() && fs::rename(&tmp, &path).is_ok() {
+                                // And so does the rename itself.
+                                let _ = File::open(&dir).and_then(|d| d.sync_all());
                                 log = append_to(&path);
                             }
                         }
