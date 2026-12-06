@@ -995,6 +995,7 @@ impl State {
                 };
                 self.early_receipts(&chat, &id);
                 self.pictures.rename(&local, &id);
+                self.rename_message(&local, &id);
                 if merged {
                     self.refresh_picture(&chat, &id);
                 }
@@ -1092,6 +1093,32 @@ impl State {
                     .avatar(&id, file.as_ref().map(|f| self.avatar_dir.join(f)));
                 self.avatars.insert(id, Avatar { file, pic, at });
             }
+        }
+    }
+
+    /// A message took its server id: what was kept under its local one follows it.
+    fn rename_message(&mut self, local: &str, id: &str) {
+        if local == id {
+            return;
+        }
+        if self.fetching.remove(local) {
+            self.fetching.insert(id.to_owned());
+        }
+        if self.gone.remove(local) {
+            self.gone.insert(id.to_owned());
+        }
+        if self.opening.as_deref() == Some(local) {
+            self.opening = Some(id.to_owned());
+        }
+        if let Some((playing, _)) = &mut self.playing
+            && playing == local
+        {
+            *playing = id.to_owned();
+        }
+        if let Some(editing) = &mut self.editing
+            && editing.id == local
+        {
+            editing.id = id.to_owned();
         }
     }
 
@@ -2337,5 +2364,26 @@ mod tests {
         });
         assert!(state.earlier.is_none());
         assert!(state.chats[ASTRID].complete);
+    }
+
+    #[test]
+    fn what_is_kept_by_a_local_id_follows_the_server_id() {
+        let mut state = linked();
+        let local = send_hej(&mut state);
+        state.fetching.insert(local.clone());
+        state.gone.insert(local.clone());
+        state.opening = Some(local.clone());
+        state.editing = Some(Editing {
+            id: local.clone(),
+            saved: String::new(),
+        });
+        sent(&mut state, &local, "3EB0RENAMED");
+        assert!(state.fetching.contains("3EB0RENAMED") && !state.fetching.contains(&local));
+        assert!(state.gone.contains("3EB0RENAMED") && !state.gone.contains(&local));
+        assert_eq!(state.opening.as_deref(), Some("3EB0RENAMED"));
+        assert_eq!(
+            state.editing.as_ref().map(|e| e.id.as_str()),
+            Some("3EB0RENAMED")
+        );
     }
 }
