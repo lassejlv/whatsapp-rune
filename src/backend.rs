@@ -582,6 +582,8 @@ async fn carry_out(
                     chat: chat.clone(),
                     id: id.clone(),
                     text: text.clone(),
+                    from_me: Some(true),
+                    sender: None,
                 }]);
                 let Some(to) = shared.wire(&chat) else {
                     continue;
@@ -596,6 +598,8 @@ async fn carry_out(
                 store.append(vec![Update::Deleted {
                     chat: chat.clone(),
                     id: id.clone(),
+                    from_me: Some(true),
+                    sender: None,
                 }]);
                 let Some(to) = shared.wire(&chat) else {
                     continue;
@@ -1695,8 +1699,21 @@ impl Session {
                     },
                 }
             }
-            Content::Edit { id, text } => Update::Edited { chat, id, text },
-            Content::Revoke { id } => Update::Deleted { chat, id },
+            // Who sent the edit or the revoke, said the way a message's author is, so the
+            // model can refuse one from anyone but the author.
+            Content::Edit { id, text } => Update::Edited {
+                chat,
+                id,
+                text,
+                from_me: Some(from_me),
+                sender: sender.filter(|_| group),
+            },
+            Content::Revoke { id } => Update::Deleted {
+                chat,
+                id,
+                from_me: Some(from_me),
+                sender: sender.filter(|_| group),
+            },
             Content::Reaction { id, emoji } => Update::Reaction {
                 chat,
                 id,

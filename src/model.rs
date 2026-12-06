@@ -315,14 +315,25 @@ pub enum Update {
     Read {
         chat: ChatId,
     },
+    /// `from_me` and `sender` say who sent the edit; only the message's author may edit it.
+    /// Updates logged before they were carried have neither and are trusted.
     Edited {
         chat: ChatId,
         id: String,
         text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from_me: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sender: Option<String>,
     },
+    /// Who deleted it, as for [`Update::Edited`].
     Deleted {
         chat: ChatId,
         id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from_me: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sender: Option<String>,
     },
     /// Someone reacted to a message; an empty emoji takes the reaction back.
     Reaction {
@@ -506,6 +517,19 @@ impl Chat {
         }
         self.revision += 1;
         self.messages.iter_mut().rev().find(|m| m.id == id)
+    }
+}
+
+/// Whether an edit or a delete from `from_me`/`sender` (an address already made canonical)
+/// came from the author of `m`. One logged without an author is trusted: it was applied
+/// before authors were carried. A message without a sender is this account's or, in a chat
+/// with one person, that person's, so `from_me` alone tells those apart. A group admin's
+/// delete of someone else's message is refused too: nothing in it says the sender is admin.
+fn by_author(m: &Message, from_me: Option<bool>, sender: Option<&str>) -> bool {
+    match from_me {
+        None => true,
+        Some(true) => m.from_me,
+        Some(false) => !m.from_me && m.sender.as_deref().is_none_or(|s| Some(s) == sender),
     }
 }
 
@@ -974,22 +998,42 @@ impl State {
                 let id = self.canon(id);
                 self.chat(&id).muted = until;
             }
-            Update::Edited { chat, id, text } => {
+            Update::Edited {
+                chat,
+                id,
+                text,
+                from_me,
+                sender,
+            } => {
                 let chat = self.canon(chat);
-                if let Some(m) = self.chat(&chat).find(&id) {
+                let sender = sender.map(|s| self.canon(s));
+                // A deleted message stays deleted, whatever edit arrives after it.
+                if let Some(m) = self.chat(&chat).find(&id)
+                    && m.kind != Kind::Deleted
+                    && by_author(m, from_me, sender.as_deref())
+                {
                     m.edited |= m.text != text;
                     m.text = text;
                 }
             }
-            Update::Deleted { chat, id } => {
+            Update::Deleted {
+                chat,
+                id,
+                from_me,
+                sender,
+            } => {
                 let chat = self.canon(chat);
-                if let Some(m) = self.chat(&chat).find(&id) {
+                let sender = sender.map(|s| self.canon(s));
+                if let Some(m) = self.chat(&chat).find(&id)
+                    && by_author(m, from_me, sender.as_deref())
+                {
                     m.kind = Kind::Deleted;
                     m.edited = false;
                     m.text.clear();
                     m.media = None;
                     m.quote = None;
                     m.reactions.clear();
+                    m.detail = None;
                 }
             }
             Update::Reaction {
@@ -1624,6 +1668,8 @@ impl State {
             chat: chat.clone(),
             id: id.clone(),
             text: text.clone(),
+            from_me: Some(true),
+            sender: None,
         });
         self.send(Command::Edit { chat, id, text });
     }
@@ -1650,6 +1696,8 @@ impl State {
         self.apply(Update::Deleted {
             chat: chat.clone(),
             id: id.to_owned(),
+            from_me: Some(true),
+            sender: None,
         });
         self.send(Command::Revoke {
             chat,

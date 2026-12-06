@@ -48,6 +48,8 @@ pub const SCENES: &[Scene] = &[
             chat: ASTRID.into(),
             id: "a8".into(),
             text: "Enig. Jeg ringer til banken mandag kl. 9".into(),
+            from_me: Some(true),
+            sender: None,
         });
         s.apply(Update::Message {
             chat: ASTRID.into(),
