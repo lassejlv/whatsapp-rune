@@ -1,0 +1,1081 @@
+//! A native WhatsApp client drawn with Rune.
+//!
+//! ```sh
+//! cargo run                                                     # the window
+//! cargo run -- --list-scenes
+//! cargo run -- --snap out/chats.png --scene chats --theme dark --scale 2
+//! cargo test
+//! ```
+
+mod backend;
+mod files;
+mod model;
+mod pictures;
+mod qr;
+mod sample;
+mod store;
+mod time;
+mod ui;
+
+use std::sync::LazyLock;
+
+use rune::{AppSpec, Chord, Chrome, Key, KeyEvent, Tx};
+use rune_kit::shell;
+
+use model::State;
+
+pub const SIZE: (f32, f32) = (1040.0, 700.0);
+
+static SEARCH: LazyLock<Chord> = LazyLock::new(|| Chord::parse("mod+k").expect("a valid chord"));
+static NEW_CHAT: LazyLock<Chord> = LazyLock::new(|| Chord::parse("mod+n").expect("a valid chord"));
+
+/// The chats as the last run left them. A scripted or rendered run starts empty.
+fn init() -> State {
+    let mut state = State::new();
+    if !rune::is_headless()
+        && let Some(dir) = store::data_dir()
+    {
+        state.media_dir = dir.join(store::MEDIA);
+        state.avatar_dir = dir.join(store::AVATARS);
+        state.restore(store::load(&dir));
+    }
+    state
+}
+
+/// Pictures decode on Rune's worker and wake the window when they are ready.
+fn setup(s: &mut State, waker: rune::Waker) {
+    s.wake_with(waker);
+}
+
+fn poll(s: &mut State, _now: f64, tx: &mut Tx) -> bool {
+    s.tick_sound(tx)
+}
+
+fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if shell::is_sidebar_toggle(ev) {
+        s.sidebar.toggle();
+        return true;
+    }
+    if SEARCH.matches_tx(ev, tx) || NEW_CHAT.matches_tx(ev, tx) {
+        s.sidebar.set_open(true);
+        s.open_search();
+        return true;
+    }
+    if ev.key == Key::Escape && s.searching {
+        s.close_search();
+        return true;
+    }
+    if ev.key == Key::Escape && s.replying.is_some() {
+        s.replying = None;
+        return true;
+    }
+    false
+}
+
+pub fn spec() -> AppSpec<State> {
+    AppSpec::<State> {
+        min_size: Some((720.0, 480.0)),
+        scenes: sample::SCENES,
+        on_key: Some(on_key),
+        setup: Some(setup),
+        poll: Some(poll),
+        ..AppSpec::new("WhatsApp", SIZE, init, ui::view)
+    }
+}
+
+fn main() {
+    // Starts the GPU device while the platform starts; the first window takes it.
+    rune::prewarm_gpu();
+    // The traffic lights sit centred on the toolbar band of the framed panel.
+    let chrome = Chrome {
+        full_size_content: true,
+        traffic_lights: Some((16.0, 25.0)),
+        drag_regions: true,
+    };
+    let mut app = rune::App::new(spec())
+        .window_options(rune::WindowOptions {
+            transparent: true,
+            ..Default::default()
+        })
+        .chrome(chrome)
+        .standard_menus();
+    if !rune::is_headless() {
+        // Once the window is up: its icon carries the unread count, and the person is asked
+        // whether messages may be announced.
+        let ready = app.handle();
+        app = app.on_ready(move |window| {
+            let window = window.clone();
+            ready.update(move |s: &mut State, _| s.use_window(window));
+            rune_notify::request_permission(|_| {});
+        });
+        // Pressing a notification opens its chat; words typed into it are sent there.
+        let pressed = app.handle();
+        rune_notify::on_click(move |click| {
+            let Some(chat) = click.get("chat").map(str::to_owned) else {
+                return;
+            };
+            let reply = click.input("reply").map(str::to_owned);
+            pressed.update(move |s: &mut State, tx| s.notice_clicked(&chat, reply, tx));
+        });
+    }
+    if !rune::is_headless()
+        && let Some(dir) = store::data_dir()
+    {
+        let handle = app.handle();
+        // Once the saved chats are loaded: write them back as one compact log, then connect.
+        app.handle().update(move |s: &mut State, _| {
+            let log = store::Store::open(dir.clone());
+            log.rewrite(s.snapshot());
+            let seed = backend::Seed {
+                account: s.me.as_ref().map(|(id, _)| id.clone()),
+                aliases: s.aliases.clone(),
+                hidden: s.hidden_ids(),
+                avatars: s.avatars.clone(),
+            };
+            s.backend = Some(backend::start(handle, dir, log, seed));
+        });
+    }
+    app.run();
+}
+
+#[cfg(test)]
+mod tests {
+    use rune::{Env, Runtime};
+
+    use super::*;
+    use crate::model::{Kind, Link, Message, Status, Update};
+    use crate::sample::{ASTRID, GROUP, linked};
+
+    fn runtime(state: State) -> Runtime<State> {
+        let mut rt = Runtime::new(state, ui::view, SIZE, Env::new(true, 2.0));
+        rt.frame(0.0);
+        rt
+    }
+
+    fn settle(rt: &mut Runtime<State>) {
+        for _ in 0..40 {
+            rt.frame(1.0 / 60.0);
+        }
+    }
+
+    fn tap(rt: &mut Runtime<State>, key: &str) {
+        let (x, y) = rt
+            .find(key)
+            .unwrap_or_else(|| panic!("no element keyed {key:?}"));
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        settle(rt);
+    }
+
+    fn incoming(id: &str, text: &str, ts: i64) -> Message {
+        Message {
+            id: id.into(),
+            text: text.into(),
+            ts,
+            status: Status::Delivered,
+            ..Message::default()
+        }
+    }
+
+    #[test]
+    fn an_unlinked_device_shows_the_code_and_no_chats() {
+        let mut state = State::new();
+        state.link = crate::qr::qr("2@code,key,key,key").map_or(Link::Starting, Link::Code);
+        let rt = runtime(state);
+        assert!(rt.find("code").is_some(), "the code is drawn");
+        assert!(rt.find("sidebar").is_none());
+    }
+
+    #[test]
+    fn pressing_a_chat_opens_it_and_reads_it() {
+        let mut rt = runtime(linked());
+        assert!(rt.find("no-chat").is_some());
+        assert_eq!(rt.state.chats[GROUP].unread, 2);
+        tap(&mut rt, &format!("chat-{GROUP}"));
+        assert_eq!(rt.state.selected.as_deref(), Some(GROUP));
+        assert_eq!(rt.state.chats[GROUP].unread, 0);
+        assert!(rt.find("msg-g7").is_some(), "the latest message is drawn");
+    }
+
+    #[test]
+    fn send_adds_a_pending_message_and_empties_the_field() {
+        let mut state = linked();
+        state.select(ASTRID);
+        state.draft = rune::TextEdit::new("  Ja tak  ");
+        let mut rt = runtime(state);
+        let before = rt.state.chats[ASTRID].messages.len();
+        tap(&mut rt, "send");
+        let chat = &rt.state.chats[ASTRID];
+        assert_eq!(chat.messages.len(), before + 1);
+        let last = chat.last().expect("a message");
+        assert_eq!(
+            (last.text.as_str(), last.status, last.from_me),
+            ("Ja tak", Status::Pending, true)
+        );
+        assert!(rt.state.draft.text.is_empty());
+        assert_eq!(rt.state.order[0], ASTRID, "the chat moves to the top");
+    }
+
+    #[test]
+    fn a_blank_draft_sends_nothing() {
+        let mut state = linked();
+        state.select(ASTRID);
+        state.draft = rune::TextEdit::new("   ");
+        let mut rt = runtime(state);
+        let before = rt.state.chats[ASTRID].messages.len();
+        tap(&mut rt, "send");
+        assert_eq!(rt.state.chats[ASTRID].messages.len(), before);
+    }
+
+    #[test]
+    fn drafts_stay_with_their_chat() {
+        let mut state = linked();
+        state.select(ASTRID);
+        state.draft = rune::TextEdit::new("Halvfærdig");
+        let mut rt = runtime(state);
+        tap(&mut rt, &format!("chat-{GROUP}"));
+        assert!(rt.state.draft.text.is_empty());
+        tap(&mut rt, &format!("chat-{ASTRID}"));
+        assert_eq!(rt.state.draft.text, "Halvfærdig");
+    }
+
+    #[test]
+    fn an_incoming_message_counts_as_unread_only_in_a_closed_chat() {
+        let mut state = linked();
+        state.select(ASTRID);
+        let now = state.clock.now;
+        state.apply(Update::Message {
+            chat: ASTRID.into(),
+            message: incoming("x1", "Kaffe?", now),
+        });
+        state.apply(Update::Message {
+            chat: GROUP.into(),
+            message: incoming("x2", "Hej", now),
+        });
+        assert_eq!(state.chats[ASTRID].unread, 0);
+        assert_eq!(state.chats[GROUP].unread, 3);
+        // The same message again (a resend, a history replay) changes nothing.
+        state.apply(Update::Message {
+            chat: GROUP.into(),
+            message: incoming("x2", "Hej", now),
+        });
+        assert_eq!(state.chats[GROUP].unread, 3);
+    }
+
+    #[test]
+    fn receipts_only_move_a_message_forward() {
+        let mut state = linked();
+        let set = |state: &mut State, status| {
+            state.apply(Update::Status {
+                chat: ASTRID.into(),
+                ids: vec!["a9".into()],
+                status,
+            })
+        };
+        set(&mut state, Status::Read);
+        set(&mut state, Status::Delivered);
+        let status = state.chats[ASTRID]
+            .messages
+            .iter()
+            .find(|m| m.id == "a9")
+            .map(|m| m.status);
+        assert_eq!(status, Some(Status::Read));
+    }
+
+    #[test]
+    fn a_sent_message_takes_its_server_id() {
+        let mut state = linked();
+        state.select(ASTRID);
+        state.draft = rune::TextEdit::new("Hej");
+        state.send_draft();
+        let local = state.chats[ASTRID].last().expect("a message").id.clone();
+        state.apply(Update::Sent {
+            chat: ASTRID.into(),
+            local,
+            id: "3EB0FF".into(),
+            ts: state.clock.now,
+        });
+        let last = state.chats[ASTRID].last().expect("a message");
+        assert_eq!((last.id.as_str(), last.status), ("3EB0FF", Status::Sent));
+        state.apply(Update::Status {
+            chat: ASTRID.into(),
+            ids: vec!["3EB0FF".into()],
+            status: Status::Delivered,
+        });
+        assert_eq!(
+            state.chats[ASTRID].last().map(|m| m.status),
+            Some(Status::Delivered)
+        );
+    }
+
+    #[test]
+    fn search_filters_the_list_and_escape_restores_it() {
+        let mut rt = runtime(linked());
+        tap(&mut rt, "search");
+        assert!(rt.state.searching);
+        rt.paste("mads");
+        settle(&mut rt);
+        assert_eq!(rt.state.visible().len(), 1);
+        assert!(rt.find(&format!("chat-{ASTRID}")).is_none());
+        rt.key(KeyEvent {
+            key: Key::Escape,
+            mods: Default::default(),
+        });
+        settle(&mut rt);
+        assert!(!rt.state.searching);
+        assert!(rt.find(&format!("chat-{ASTRID}")).is_some());
+    }
+
+    #[test]
+    fn the_log_replays_to_the_same_chats() {
+        let state = linked();
+        let mut replayed = State::new();
+        replayed.apply_all(state.snapshot());
+        assert_eq!(replayed.order, state.order);
+        assert_eq!(replayed.chats[GROUP].unread, 2);
+        assert_eq!(
+            replayed.chats[ASTRID].messages,
+            state.chats[ASTRID].messages
+        );
+        assert_eq!(replayed.chat_name(&replayed.chats[GROUP]), "Søndagsløb");
+    }
+
+    #[test]
+    fn history_adds_messages_without_counting_them_unread() {
+        let mut state = linked();
+        let before = state.chats[ASTRID].unread;
+        let last = state.chats[ASTRID].last_ts();
+        state.apply(Update::History {
+            chat: ASTRID.into(),
+            messages: vec![incoming("old-1", "Fra sidste år", last - 400 * 86_400)],
+        });
+        let chat = &state.chats[ASTRID];
+        assert_eq!(chat.unread, before);
+        assert_eq!(chat.messages[0].id, "old-1");
+        assert_eq!(chat.last_ts(), last);
+    }
+
+    #[test]
+    fn a_phone_name_never_replaces_a_saved_one() {
+        let mut state = State::new();
+        let name = |name: &str, weak| Update::Name {
+            id: ASTRID.into(),
+            name: name.into(),
+            weak,
+        };
+        state.apply(name("astrid 🌿", true));
+        assert_eq!(state.person(ASTRID), "astrid 🌿");
+        state.apply(name("Astrid Møller", false));
+        state.apply(name("astrid 🌿", true));
+        assert_eq!(state.person(ASTRID), "Astrid Møller");
+    }
+
+    #[test]
+    fn a_typing_notice_expires_unless_a_newer_one_replaced_it() {
+        let mut state = linked();
+        state.set_typing(ASTRID, Some(ASTRID.into()), 1);
+        state.set_typing(ASTRID, Some(ASTRID.into()), 2);
+        assert!(!state.typing_expired(ASTRID, 1));
+        assert!(state.chats[ASTRID].typing.is_some());
+        assert!(state.typing_expired(ASTRID, 2));
+        assert!(state.chats[ASTRID].typing.is_none());
+    }
+
+    #[test]
+    fn nothing_is_read_while_the_window_is_in_the_background() {
+        let mut state = linked();
+        state.select(ASTRID);
+        state.set_focused(false);
+        let ts = state.clock.now;
+        state.apply(Update::Message {
+            chat: ASTRID.into(),
+            message: incoming("bg-1", "Er du der?", ts),
+        });
+        assert_eq!(state.chats[ASTRID].unread, 1);
+        state.set_focused(true);
+        assert_eq!(state.chats[ASTRID].unread, 0);
+    }
+
+    #[test]
+    fn a_relaunch_fails_what_was_still_sending() {
+        let mut state = linked();
+        state.select(ASTRID);
+        state.draft = rune::TextEdit::new("Sendes aldrig");
+        state.send_draft();
+        let mut relaunched = State::new();
+        relaunched.restore(state.snapshot());
+        let last = relaunched.chats[ASTRID]
+            .last()
+            .expect("the message is kept");
+        assert_eq!(last.text, "Sendes aldrig");
+        assert_eq!(last.status, Status::Failed);
+    }
+
+    #[test]
+    fn a_message_sent_now_lands_below_one_from_a_later_clock() {
+        let mut state = linked();
+        state.select(ASTRID);
+        let ahead = state.clock.now + 30;
+        state.apply(Update::Message {
+            chat: ASTRID.into(),
+            message: incoming("ahead-1", "Lige nu", ahead),
+        });
+        state.draft = rune::TextEdit::new("Svar");
+        state.send_draft();
+        assert_eq!(
+            state.chats[ASTRID].last().map(|m| m.text.as_str()),
+            Some("Svar")
+        );
+    }
+
+    #[test]
+    fn a_reaction_is_given_and_taken_back() {
+        let mut state = linked();
+        state.select(ASTRID);
+        state.react("a7", "👍");
+        let mine = |s: &State| {
+            s.chats[ASTRID]
+                .message("a7")
+                .and_then(|m| m.my_reaction().map(str::to_owned))
+        };
+        assert_eq!(mine(&state).as_deref(), Some("👍"));
+        state.react("a7", "❤️");
+        assert_eq!(mine(&state).as_deref(), Some("❤️"), "one reaction a person");
+        state.react("a7", "❤️");
+        assert_eq!(mine(&state), None);
+        // Someone else's stays, and counts with the same emoji from others.
+        let g3 = state.chats[GROUP].message("g3").expect("a message");
+        assert_eq!(g3.reaction_counts()[0], ("❤️", 2, false));
+    }
+
+    #[test]
+    fn a_reply_carries_what_it_answers() {
+        let mut state = linked();
+        state.select(ASTRID);
+        state.reply_to("a7");
+        state.draft = rune::TextEdit::new("Onsdag?");
+        state.send_draft();
+        let last = state.chats[ASTRID].last().expect("a message");
+        let quote = last.quote.as_ref().expect("a quote");
+        assert_eq!((quote.id.as_str(), quote.from_me), ("a7", false));
+        assert!(quote.text.starts_with("Jo, og der er elevator"));
+        assert!(state.replying.is_none());
+        let rt = runtime(state);
+        assert!(
+            rt.find(&format!(
+                "msg-{}/line/stack/bubble/quote",
+                rt.state.chats[ASTRID].last().unwrap().id
+            ))
+            .is_some()
+        );
+    }
+
+    #[test]
+    fn picked_files_go_out_with_the_draft_as_caption() {
+        let dir = std::env::temp_dir().join(format!("whatsapp-rune-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a folder");
+        let (photo, note) = (dir.join("Tegning æøå.png"), dir.join("Noter.txt"));
+        std::fs::write(&photo, b"not really a png").expect("a file");
+        std::fs::write(&note, b"hej").expect("a file");
+
+        let mut state = linked();
+        state.select(ASTRID);
+        let mut rt = runtime(state);
+        tap(&mut rt, "attach");
+        assert!(rt.file_dialog().is_some(), "attach asks for files");
+        rt.resolve_file_dialog_files(Some(vec![photo.clone(), note.clone()]))
+            .expect("the dialog answers");
+        settle(&mut rt);
+        assert_eq!(rt.state.staged.len(), 2);
+        assert!(rt.find("staged").is_some());
+        rt.state.draft = rune::TextEdit::new("Se her");
+        settle(&mut rt);
+        let before = rt.state.chats[ASTRID].messages.len();
+        tap(&mut rt, "send");
+        let sent = &rt.state.chats[ASTRID].messages[before..];
+        assert_eq!(
+            sent.len(),
+            2,
+            "one message a file, the text as the first one's caption"
+        );
+        assert_eq!(
+            (sent[0].kind, sent[0].text.as_str()),
+            (Kind::Photo, "Se her")
+        );
+        assert_eq!((sent[1].kind, sent[1].text.as_str()), (Kind::Document, ""));
+        assert_eq!(
+            sent[1].media.as_ref().and_then(|m| m.name.as_deref()),
+            Some("Noter.txt")
+        );
+        assert!(rt.state.staged.is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_failed_message_can_be_sent_again() {
+        let mut state = linked();
+        state.select(crate::sample::LONG);
+        let mut rt = runtime(state);
+        tap(&mut rt, "msg-l4/line/stack/failed/retry");
+        let status = rt.state.chats[crate::sample::LONG]
+            .message("l4")
+            .map(|m| m.status);
+        assert_eq!(status, Some(Status::Pending));
+        assert!(rt.find("msg-l4/line/stack/failed/retry").is_none());
+    }
+
+    #[test]
+    fn a_hidden_address_joins_its_phone_number() {
+        const HIDDEN: &str = "88112233445566@lid";
+        let mut state = linked();
+        let now = state.clock.now;
+        state.apply(Update::Message {
+            chat: HIDDEN.into(),
+            message: incoming("h1", "Hvem er det?", now),
+        });
+        assert_eq!(state.chat_name(&state.chats[HIDDEN]), "Unknown");
+        state.select(HIDDEN);
+        let before = state.chats[ASTRID].messages.len();
+        state.apply(Update::Alias {
+            from: HIDDEN.into(),
+            to: ASTRID.into(),
+        });
+        assert!(!state.chats.contains_key(HIDDEN), "the two chats are one");
+        assert_eq!(state.chats[ASTRID].messages.len(), before + 1);
+        assert_eq!(state.selected.as_deref(), Some(ASTRID));
+        // What still arrives under the hidden address lands in the same chat.
+        state.apply(Update::Message {
+            chat: HIDDEN.into(),
+            message: incoming("h2", "Nå, det er mig", now + 1),
+        });
+        assert_eq!(
+            state.chats[ASTRID].last().map(|m| m.id.as_str()),
+            Some("h2")
+        );
+        // And a relaunch remembers.
+        let mut relaunched = State::new();
+        relaunched.restore(state.snapshot());
+        assert_eq!(
+            relaunched.aliases.get(HIDDEN).map(String::as_str),
+            Some(ASTRID)
+        );
+        assert!(!relaunched.chats.contains_key(HIDDEN));
+    }
+
+    #[test]
+    fn a_long_chat_builds_only_the_rows_near_the_window() {
+        let mut state = linked();
+        let now = state.clock.now;
+        let messages = (0..3000)
+            .map(|n| {
+                incoming(
+                    &format!("old-{n}"),
+                    "Endnu en besked",
+                    now - 90 * 86_400 + n * 60,
+                )
+            })
+            .collect();
+        state.apply(Update::History {
+            chat: ASTRID.into(),
+            messages,
+        });
+        state.select(ASTRID);
+        let rt = runtime(state);
+        assert!(rt.find("msg-a9").is_some(), "the latest message is drawn");
+        assert!(rt.find("msg-old-0").is_none(), "the oldest is not built");
+        let built = rt.elements().len();
+        assert!(built < 1500, "{built} elements for 3000 messages");
+    }
+
+    #[test]
+    fn earlier_messages_are_asked_for_until_the_phone_has_none() {
+        let mut state = linked();
+        state.select(ASTRID);
+        let mut rt = runtime(state);
+        let (_, before) = rt.find("earlier").expect("the way further back");
+        rt.wheel(700.0, 300.0, 4000.0);
+        settle(&mut rt);
+        if rt.find("earlier").is_some_and(|(_, y)| y <= before) {
+            rt.wheel(700.0, 300.0, -8000.0);
+            settle(&mut rt);
+        }
+        tap(&mut rt, "earlier");
+        assert_eq!(rt.state.earlier.as_deref(), Some(ASTRID));
+        let oldest = rt.state.chats[ASTRID].messages[0].clone();
+        let older = || Update::History {
+            chat: ASTRID.into(),
+            messages: vec![incoming("before-1", "Fra før", oldest.ts - 86_400)],
+        };
+        rt.update(|s, _| s.apply(older()));
+        assert!(rt.state.earlier.is_none());
+        assert!(!rt.state.chats[ASTRID].complete);
+        // An answer that brings nothing new was the last one.
+        rt.update(|s, _| {
+            s.load_earlier();
+            s.apply(older());
+        });
+        assert!(rt.state.chats[ASTRID].complete);
+        settle(&mut rt);
+        assert!(rt.find("earlier").is_none());
+    }
+
+    #[test]
+    fn a_typed_number_or_a_contact_starts_a_chat() {
+        use crate::model::Finding;
+        use crate::sample::JORGEN;
+        let mut rt = runtime(linked());
+        tap(&mut rt, "new-chat");
+        assert!(rt.state.searching);
+        rt.paste("jørgen");
+        settle(&mut rt);
+        tap(&mut rt, &format!("contact-{JORGEN}"));
+        assert_eq!(rt.state.selected.as_deref(), Some(JORGEN));
+        assert!(!rt.state.searching);
+        assert!(rt.find("draft").is_some(), "the new chat can be written in");
+
+        tap(&mut rt, "new-chat");
+        rt.paste("+45 61 22 33 44");
+        settle(&mut rt);
+        tap(&mut rt, "number");
+        assert_eq!(
+            rt.state.finding,
+            Some(Finding::Looking("4561223344".into()))
+        );
+        rt.state.found("4561223344", None);
+        settle(&mut rt);
+        assert_eq!(
+            rt.state.finding,
+            Some(Finding::Missing("4561223344".into()))
+        );
+        rt.state.finding = Some(Finding::Looking("4561223344".into()));
+        rt.state
+            .found("4561223344", Some("4561223344@s.whatsapp.net".into()));
+        assert_eq!(
+            rt.state.selected.as_deref(),
+            Some("4561223344@s.whatsapp.net")
+        );
+        assert_eq!(crate::model::phone_number("hej 12345678"), None);
+        assert_eq!(
+            crate::model::phone_number("0045 61-22 33 44").as_deref(),
+            Some("4561223344")
+        );
+    }
+
+    #[test]
+    fn a_secondary_press_offers_what_a_message_can_do() {
+        let mut state = linked();
+        state.select(ASTRID);
+        let mut rt = runtime(state);
+        let (x, y) = rt.find("msg-a9/line/stack/bubble").expect("a bubble");
+        rt.secondary_down(x, y);
+        rt.secondary_up(x, y);
+        settle(&mut rt);
+        let menu = rt.popup_menu().expect("a menu");
+        assert!(menu.find("reply").is_some());
+        assert!(menu.find("copy").is_some());
+        assert!(menu.find("react:👍").is_some());
+        rt.resolve_popup(Some("reply")).expect("the menu answers");
+        settle(&mut rt);
+        assert_eq!(rt.state.replying.as_deref(), Some("a9"));
+        assert!(rt.find("replying").is_some());
+        rt.key(KeyEvent {
+            key: Key::Escape,
+            mods: Default::default(),
+        });
+        settle(&mut rt);
+        assert!(rt.state.replying.is_none());
+    }
+
+    #[test]
+    fn media_and_profile_pictures_survive_a_relaunch() {
+        use crate::model::Media;
+        let mut state = linked();
+        state.apply_all([
+            Update::Media {
+                chat: ASTRID.into(),
+                id: "a5".into(),
+                media: Media {
+                    file: Some("a5.jpg".into()),
+                    ..state.chats[ASTRID]
+                        .message("a5")
+                        .and_then(|m| m.media.clone())
+                        .expect("a photo")
+                },
+            },
+            Update::Avatar {
+                id: ASTRID.into(),
+                file: Some("astrid-1.jpg".into()),
+                pic: Some("1".into()),
+                at: 100,
+            },
+        ]);
+        let mut relaunched = State::new();
+        relaunched.restore(state.snapshot());
+        let photo = relaunched.chats[ASTRID].message("a5").expect("a photo");
+        assert_eq!(
+            photo.media.as_ref().and_then(|m| m.file.as_deref()),
+            Some("a5.jpg")
+        );
+        assert_eq!(relaunched.avatars[ASTRID].pic.as_deref(), Some("1"));
+        assert_eq!(
+            relaunched.chats[GROUP]
+                .message("g3")
+                .map(|m| m.reactions.len()),
+            Some(3)
+        );
+    }
+
+    #[test]
+    fn a_message_to_a_background_window_is_announced() {
+        use crate::sample::{MADS, MOR};
+        let mut state = linked();
+        state.select(ASTRID);
+        let now = state.clock.now;
+        let arrive = |state: &mut State, chat: &str, message: Message| {
+            state.apply(Update::Message {
+                chat: chat.into(),
+                message,
+            })
+        };
+        // In front: nothing is announced, whichever chat it lands in.
+        arrive(&mut state, MOR, incoming("n0", "Ringer du?", now));
+        assert!(state.announced.is_empty());
+
+        state.set_focused(false);
+        arrive(&mut state, ASTRID, incoming("n1", "Er du der?", now));
+        let mut grouped = incoming("n2", "Vi løber kl. 9", now);
+        grouped.sender = Some(MADS.into());
+        arrive(&mut state, GROUP, grouped);
+        let said: Vec<(&str, &str)> = state
+            .announced
+            .iter()
+            .map(|n| (n.title.as_str(), n.body.as_str()))
+            .collect();
+        assert_eq!(
+            said,
+            [
+                ("Astrid Holm", "Er du der?"),
+                ("Søndagsløb", "Mads Kjær: Vi løber kl. 9")
+            ]
+        );
+
+        // Not announced: what this account sent, what waited for the connection, what
+        // arrives twice, and anything in a muted chat. Unread still counts.
+        let mut mine = incoming("n3", "Sendt fra telefonen", now);
+        mine.from_me = true;
+        arrive(&mut state, ASTRID, mine);
+        arrive(
+            &mut state,
+            ASTRID,
+            incoming("n4", "Fra i morges", now - 3600),
+        );
+        arrive(&mut state, ASTRID, incoming("n1", "Er du der?", now));
+        state.apply(Update::Mute {
+            id: MOR.into(),
+            until: i64::MAX,
+        });
+        let before = state.badge_total();
+        arrive(&mut state, MOR, incoming("n5", "Hallo?", now));
+        assert_eq!(state.announced.len(), 2);
+        assert_eq!(state.chats[ASTRID].unread, 2);
+        assert_eq!(state.chats[MOR].unread, 3);
+        assert_eq!(
+            state.badge_total(),
+            before,
+            "a muted chat stays off the icon"
+        );
+
+        let mut relaunched = State::new();
+        relaunched.restore(state.snapshot());
+        assert!(relaunched.chats[MOR].is_muted(now));
+        assert!(
+            relaunched.announced.is_empty(),
+            "a relaunch announces nothing"
+        );
+    }
+
+    #[test]
+    fn a_notification_opens_its_chat_or_carries_a_reply() {
+        let mut state = linked();
+        state.select(ASTRID);
+        state.set_focused(false);
+        let mut rt = runtime(state);
+        let before = rt.state.chats[GROUP].messages.len();
+        rt.update(|s, tx| s.notice_clicked(GROUP, Some("  Jeg er med  ".into()), tx));
+        let group = &rt.state.chats[GROUP];
+        assert_eq!(group.messages.len(), before + 1);
+        assert_eq!(
+            group.last().map(|m| (m.text.as_str(), m.status)),
+            Some(("Jeg er med", Status::Pending))
+        );
+        assert_eq!(group.unread, 0, "answering reads the chat");
+        assert_eq!(
+            rt.state.selected.as_deref(),
+            Some(ASTRID),
+            "and opens nothing"
+        );
+
+        rt.update(|s, tx| s.notice_clicked(crate::sample::MOR, None, tx));
+        settle(&mut rt);
+        assert_eq!(rt.state.selected.as_deref(), Some(crate::sample::MOR));
+        assert_eq!(rt.state.chats[crate::sample::MOR].unread, 0);
+        assert!(rt.find("msg-m2").is_some());
+    }
+
+    #[test]
+    fn rows_and_messages_reach_assistive_technology() {
+        let mut state = linked();
+        state.select(ASTRID);
+        let rt = runtime(state);
+        let tree = rt.accessibility_json().to_string();
+        for words in [
+            "Søndagsløb",
+            "2 unread",
+            "Search",
+            "Message Astrid Holm",
+            "Send",
+            "You: Skal jeg tage noget med i morgen?",
+            "Delivered",
+            "Attach files",
+            "New chat",
+            "In reply to Astrid Holm",
+            "👍, 1",
+            "Photo, fetching",
+        ] {
+            assert!(tree.contains(words), "the tree names {words:?}");
+        }
+    }
+
+    #[test]
+    fn pasted_files_and_images_stage_and_send() {
+        use rune::{ClipboardContent, ClipboardImage};
+
+        let dir = std::env::temp_dir().join(format!("whatsapp-rune-paste-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a folder");
+        let note = dir.join("Noter.txt");
+        std::fs::write(&note, b"hej").expect("a file");
+
+        let rgba: Vec<u8> = (0..16u8).flat_map(|i| [i * 15, 80, 200, 255]).collect();
+        let rgba2: Vec<u8> = (0..16u8).flat_map(|i| [200, i * 12, 60, 255]).collect();
+        let shot = ClipboardImage::from_rgba(4, 4, &rgba).expect("a png");
+        let shot2 = ClipboardImage::from_rgba(4, 4, &rgba2).expect("a second png");
+        let icon = ClipboardImage::from_rgba(2, 2, &rgba[..16]).expect("an icon png");
+
+        let mut state = linked();
+        state.media_dir = dir.join("media");
+        state.select(ASTRID);
+        let board = rune::clipboard::memory();
+        let mut rt = runtime(state);
+        rt.use_clipboard(&board);
+        let paste = |rt: &mut Runtime<State>| {
+            rt.update(|_, tx| tx.request_paste());
+            settle(rt);
+        };
+
+        // Plain text still pastes into the draft field as usual.
+        board.set_content(ClipboardContent::new("Se her"));
+        paste(&mut rt);
+        assert_eq!(rt.state.draft.text, "Se her");
+        assert!(rt.state.staged.is_empty());
+
+        // Finder-style file paste carries file URLs alongside the filename text and an icon image:
+        // only the file is staged, and the draft text is untouched.
+        board.set_content(
+            ClipboardContent::new("Noter.txt")
+                .with_image(icon)
+                .with_files([note.clone()]),
+        );
+        paste(&mut rt);
+        assert_eq!(rt.state.draft.text, "Se her");
+        assert_eq!(rt.state.staged.len(), 1);
+        assert_eq!(
+            (rt.state.staged[0].name.as_str(), rt.state.staged[0].kind),
+            ("Noter.txt", Kind::Document)
+        );
+
+        // Pasting the exact same screenshot twice deduplicates; a second distinct screenshot gets its own slot.
+        board.set_content(ClipboardContent::default().with_image(shot.clone()));
+        paste(&mut rt);
+        paste(&mut rt);
+        assert_eq!(
+            rt.state.staged.len(),
+            2,
+            "identical pasted image is not duplicated"
+        );
+        board.set_content(ClipboardContent::default().with_image(shot2));
+        paste(&mut rt);
+        assert_eq!(rt.state.staged.len(), 3);
+        assert_eq!(rt.state.staged[1].name, "Image.png");
+        assert_eq!(rt.state.staged[2].name, "Image 2.png");
+        assert_eq!((rt.state.staged[1].w, rt.state.staged[1].h), (4, 4));
+        let first_temp = rt.state.staged[1].path.clone();
+        let second_temp = rt.state.staged[2].path.clone();
+        assert!(first_temp.exists() && second_temp.exists());
+
+        rt.update(|s, _| s.unstage(&first_temp));
+        settle(&mut rt);
+        assert!(!first_temp.exists(), "unstaged clipboard image is deleted");
+        assert!(second_temp.exists());
+
+        // Sending turns the staged file and pasted image into outgoing messages.
+        let before = rt.state.chats[ASTRID].messages.len();
+        tap(&mut rt, "send");
+        let sent = &rt.state.chats[ASTRID].messages[before..];
+        assert_eq!(sent.len(), 2);
+        assert_eq!(
+            (sent[0].kind, sent[0].text.as_str()),
+            (Kind::Document, "Se her")
+        );
+        assert_eq!((sent[1].kind, sent[1].text.as_str()), (Kind::Photo, ""));
+        let media = sent[1].media.as_ref().expect("photo media");
+        assert_eq!((media.w, media.h), (4, 4));
+        let out = crate::files::outgoing(&second_temp, Kind::Photo).expect("decodes pasted png");
+        assert_eq!((out.w, out.h, out.mime.as_str()), (4, 4, "image/png"));
+
+        drop(rt);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn pasting_an_image_works_without_focus_and_ignores_closed_chats() {
+        use rune::{ClipboardContent, ClipboardImage};
+
+        let dir =
+            std::env::temp_dir().join(format!("whatsapp-rune-root-paste-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a folder");
+        let rgba: Vec<u8> = (0..16u8).flat_map(|i| [i * 10, 40, 180, 255]).collect();
+        let shot = ClipboardImage::from_rgba(4, 4, &rgba).expect("a png");
+
+        let mut state = linked();
+        state.media_dir = dir.join("media");
+        let board = rune::clipboard::memory();
+        let mut rt = runtime(state);
+        rt.use_clipboard(&board);
+        board.set_content(ClipboardContent::default().with_image(shot));
+
+        // No chat open: pasting does nothing.
+        rt.update(|_, tx| tx.request_paste());
+        settle(&mut rt);
+        assert!(rt.state.staged.is_empty());
+
+        // Open a chat, unfocus the draft, and paste: root handler stages it and focuses draft.
+        tap(&mut rt, &format!("chat-{ASTRID}"));
+        rt.update(|s, _| s.draft.focused = false);
+        settle(&mut rt);
+        rt.update(|_, tx| tx.request_paste());
+        settle(&mut rt);
+        assert_eq!(rt.state.staged.len(), 1);
+        assert_eq!(rt.state.staged[0].name, "Image.png");
+        assert!(rt.state.draft.focused);
+        let temp = rt.state.staged[0].path.clone();
+        assert!(temp.exists());
+
+        // Switching chats clears staged files and deletes the temporary clipboard copy.
+        tap(&mut rt, &format!("chat-{GROUP}"));
+        assert!(rt.state.staged.is_empty());
+        assert!(!temp.exists());
+
+        // Search field stays plain text and never triggers file staging.
+        tap(&mut rt, "search");
+        board.set_content(ClipboardContent::new("mads"));
+        rt.update(|_, tx| tx.request_paste());
+        settle(&mut rt);
+        assert_eq!(rt.state.search.text, "mads");
+        assert!(rt.state.staged.is_empty());
+
+        drop(rt);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn an_echoed_sent_image_never_shows_twice() {
+        use crate::model::Media;
+
+        let mut state = linked();
+        state.select(ASTRID);
+        let before = state.chats[ASTRID].messages.len();
+        let dir =
+            std::env::temp_dir().join(format!("whatsapp-rune-echo-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a folder");
+        let photo = dir.join("shot.png");
+        std::fs::write(&photo, b"png").expect("a file");
+        state.stage(&[photo]);
+        state.send_draft();
+
+        let local = state.chats[ASTRID]
+            .last()
+            .expect("pending photo")
+            .id
+            .clone();
+        let ts = state.clock.now;
+
+        // WhatsApp echoes the sent photo under its server id before Update::Sent arrives.
+        state.apply(Update::Message {
+            chat: ASTRID.into(),
+            message: Message {
+                id: "3EB0PHOTO".into(),
+                from_me: true,
+                kind: Kind::Photo,
+                ts,
+                status: Status::Sent,
+                media: Some(Media {
+                    path: "/v/photo".into(),
+                    ..Media::default()
+                }),
+                ..Message::default()
+            },
+        });
+        assert_eq!(state.chats[ASTRID].messages.len(), before + 2);
+
+        // Update::Media + Update::Sent fold the local copy into the echoed message.
+        state.apply_all([
+            Update::Media {
+                chat: ASTRID.into(),
+                id: local.clone(),
+                media: Media {
+                    path: "/v/photo".into(),
+                    w: 800,
+                    h: 600,
+                    file: Some("local-kept.png".into()),
+                    ..Media::default()
+                },
+            },
+            Update::Sent {
+                chat: ASTRID.into(),
+                local,
+                id: "3EB0PHOTO".into(),
+                ts,
+            },
+        ]);
+
+        let chat = &state.chats[ASTRID];
+        assert_eq!(chat.messages.len(), before + 1, "merged into one message");
+        let last = chat.last().expect("the photo");
+        assert_eq!(last.id, "3EB0PHOTO");
+        let media = last.media.as_ref().expect("media kept");
+        assert_eq!(media.file.as_deref(), Some("local-kept.png"));
+        assert_eq!((media.w, media.h), (800, 600));
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn sidebar_uses_system_material_unless_reduced_transparency() {
+        let mut state = linked();
+        state.select(ASTRID);
+        let mut rt = runtime(state);
+        assert!(
+            rt.system_materials()
+                .iter()
+                .any(|m| m.material == rune::SystemMaterial::Sidebar),
+            "shell backs the sidebar with the native sidebar material"
+        );
+
+        rt.set_system_reduced_transparency(true);
+        rt.frame(0.0);
+        assert!(
+            rt.system_materials().is_empty(),
+            "reduced transparency falls back to solid fill"
+        );
+    }
+}

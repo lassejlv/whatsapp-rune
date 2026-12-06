@@ -1,0 +1,7 @@
+{"events": [
+  {"t": 0.2, "type": "tap", "key": "chat-4520112233@s.whatsapp.net"},
+  {"t": 0.6, "type": "tap", "key": "draft"},
+  {"t": 0.8, "type": "type", "text": "Jeg tager kage med"},
+  {"t": 1.6, "type": "key", "name": "Enter"},
+  {"t": 2.6, "type": "mark", "name": "end"}
+]}

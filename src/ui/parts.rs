@@ -1,0 +1,146 @@
+//! Small pieces every screen shares: the icon set, identity avatars and delivery marks.
+
+use rune::{El, Icon, SurfaceFit, icon, row, text};
+
+use super::theme::{Theme, identity, identity_ink};
+use crate::model::{Kind, State, Status};
+
+/// One icon set (Lunicons, added via `lunicons` CLI into `assets/icons`), drawn on a 24 point
+/// grid with a 2 point round stroke, shown at 16 or 18 points.
+macro_rules! icons {
+    ($($name:ident = $id:literal, $body:literal;)*) => {
+        $(pub static $name: Icon = Icon {
+            name: $id,
+            view: 24.0,
+            body: concat!(
+                r#"<g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">"#,
+                $body,
+                "</g>"
+            ),
+        };)*
+    };
+}
+
+macro_rules! solid_icons {
+    ($($name:ident = $id:literal, $body:literal;)*) => {
+        $(pub static $name: Icon = Icon {
+            name: $id,
+            view: 24.0,
+            body: concat!(r#"<g fill="currentColor">"#, $body, "</g>"),
+        };)*
+    };
+}
+
+icons! {
+    SEARCH = "wa-search", r#"<circle cx="11" cy="11" r="7"/><path d="M8.1 10.22A3 3 0 0 1 10.22 8.1"/><path d="M16 16L20 20"/>"#;
+    ARROW_UP = "wa-arrow-up", r#"<path d="M12 20V4"/><path d="M6 10L12 4L18 10"/>"#;
+    CHECK = "wa-check", r#"<path d="M4 12L9 17L20 6"/>"#;
+    CHECK_CHECK = "wa-check-check", r#"<path d="M3 12L7 16L15 8"/><path d="M12 15L13 16L21 8"/>"#;
+    CLOCK = "wa-clock", r#"<circle cx="12" cy="12" r="9"/><path d="M12 7V12L15 14"/>"#;
+    ALERT = "wa-alert", r#"<circle cx="12" cy="12" r="9"/><path d="M12 7V13"/><path d="M12 17h0"/>"#;
+    IMAGE = "wa-image", r#"<rect x="3" y="4" width="18" height="16" rx="3"/><circle cx="8" cy="10" r="2"/><path d="M7 20L13.73 13.27A2 2 0 0 1 16.4 13.12L21 16.8"/>"#;
+    VIDEO = "wa-video", r#"<rect x="3" y="6" width="12" height="12" rx="3"/><path d="M15 10L18.83 8.09A1.5 1.5 0 0 1 21 9.43V14.57A1.5 1.5 0 0 1 18.83 15.91L15 14"/><path d="M7 10h0"/>"#;
+    MIC = "wa-mic", r#"<rect x="9" y="3" width="6" height="11" rx="3"/><path d="M9 8H15"/><path d="M5 11a7 7 0 0 0 14 0"/><path d="M12 18V21"/>"#;
+    FILE = "wa-file", r#"<path d="M8 3H13.38A1.5 1.5 0 0 1 14.44 3.44L18.56 7.56A1.5 1.5 0 0 1 19 8.62V18A3 3 0 0 1 16 21H8A3 3 0 0 1 5 18V6A3 3 0 0 1 8 3Z"/><path d="M14 3V6a2 2 0 0 0 2 2H19"/>"#;
+    PIN = "wa-pin", r#"<path d="M12 21c-3.5-3.2-7-6.9-7-11a7 7 0 0 1 14 0c0 4.1-3.5 7.8-7 11Z"/><circle cx="12" cy="10" r="3"/>"#;
+    USER = "wa-user", r#"<circle cx="12" cy="7" r="4"/><path d="M4 21v-1a5 5 0 0 1 5-5h6a5 5 0 0 1 5 5v1"/>"#;
+    USERS = "wa-users", r#"<circle cx="9" cy="7" r="4"/><path d="M3 21v-1a5 5 0 0 1 5-5h2a5 5 0 0 1 5 5v1"/><path d="M16 3A4 4 0 0 1 16 11"/><path d="M18 15a3 3 0 0 1 3 3v3"/>"#;
+    CHART = "wa-chart", r#"<path d="M3 3v15a3 3 0 0 0 3 3h15"/><path d="M8 12V16"/><path d="M13 8V16"/><path d="M18 5V16"/>"#;
+    PHONE = "wa-phone", r#"<path d="M8 3H6a3 3 0 0 0-3 3c0 8.3 6.7 15 15 15a3 3 0 0 0 3-3v-1.6a2 2 0 0 0-1.4-1.9l-2.9-.9a2 2 0 0 0-2 .5l-1.4 1.4a12 12 0 0 1-5.8-5.8l1.4-1.4A2 2 0 0 0 10 6.9V5a2 2 0 0 0-2-2Z"/>"#;
+    BAN = "wa-ban", r#"<circle cx="12" cy="12" r="9"/><path d="M5.64 5.64L18.36 18.36"/>"#;
+    CHEVRONS = "wa-chevrons", r#"<path d="M7 15L12 20L17 15"/><path d="M7 9L12 4L17 9"/>"#;
+    PAPERCLIP = "wa-paperclip", r#"<path d="M13.77 10.73L8.11 16.39C7.33 17.17 7.33 18.44 8.11 19.22C8.89 20 10.16 20 10.94 19.22L17.3 12.85C18.87 11.29 18.87 8.76 17.3 7.2C15.74 5.63 13.21 5.63 11.65 7.2L4.58 14.27"/>"#;
+    PLUS = "wa-plus", r#"<path d="M12 5V19"/><path d="M5 12H19"/>"#;
+    X = "wa-x", r#"<path d="M6 6L18 18"/><path d="M18 6L6 18"/>"#;
+    DOWNLOAD = "wa-download", r#"<path d="M4 14v3a3 3 0 0 0 3 3h10a3 3 0 0 0 3-3v-3"/><path d="M12 3V15"/><path d="M7 10L12 15L17 10"/>"#;
+    LOG_OUT = "wa-log-out", r#"<path d="M10 4H7a3 3 0 0 0-3 3v10a3 3 0 0 0 3 3h3"/><path d="M10 12H20"/><path d="M16 8L20 12L16 16"/>"#;
+}
+
+solid_icons! {
+    PLAY = "wa-play", r#"<path d="M10.23 5.27L17.46 9.39Q18.16 9.79 18.57 10.49Q18.97 11.19 18.97 12Q18.97 12.81 18.57 13.51Q18.16 14.21 17.45 14.61L10.24 18.73Q9.42 19.19 8.49 19.19Q7.55 19.19 6.74 18.72Q5.93 18.25 5.47 17.44Q5 16.63 5 15.69V8.31Q5 7.37 5.47 6.56Q5.93 5.75 6.74 5.28Q7.55 4.81 8.49 4.81Q9.42 4.81 10.23 5.27Z"/>"#;
+    PAUSE = "wa-pause", r#"<path d="M16 3Q17.24 3 18.12 3.88Q19 4.76 19 6V18Q19 19.24 18.12 20.12Q17.24 21 16 21Q14.76 21 13.88 20.12Q13 19.24 13 18V6Q13 4.76 13.88 3.88Q14.76 3 16 3ZM8 3Q9.24 3 10.12 3.88Q11 4.76 11 6V18Q11 19.24 10.12 20.12Q9.24 21 8 21Q6.76 21 5.88 20.12Q5 19.24 5 18V6Q5 4.76 5.88 3.88Q6.76 3 8 3Z"/>"#;
+}
+
+/// The icon in front of a message that isn't plain text.
+pub fn kind_icon(kind: Kind) -> Option<&'static Icon> {
+    Some(match kind {
+        Kind::Text => return None,
+        Kind::Photo | Kind::Sticker => &IMAGE,
+        Kind::Video => &VIDEO,
+        Kind::Voice | Kind::Audio => &MIC,
+        Kind::Document | Kind::Other => &FILE,
+        Kind::Location => &PIN,
+        Kind::Contact => &USER,
+        Kind::Poll => &CHART,
+        Kind::Call => &PHONE,
+        Kind::Deleted => &BAN,
+    })
+}
+
+/// Up to two initials of a name; empty for a phone number or a name without letters.
+pub fn initials(name: &str) -> String {
+    name.split_whitespace()
+        .filter_map(|w| w.chars().find(|c| c.is_alphabetic()))
+        .take(2)
+        .flat_map(|c| c.to_uppercase())
+        .collect()
+}
+
+/// A chat's round mark: its profile picture when it has one, drawn over the identity mark
+/// that shows until the picture is decoded and whenever there is none.
+pub fn avatar(s: &State, t: &Theme, seed: &str, name: &str, group: bool, size: f32) -> El {
+    let mark = identity_mark(t, seed, name, group, size);
+    match s.pictures.avatar_of(seed) {
+        Some(picture) => mark.child(
+            row()
+                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                .radius(size / 2.0)
+                .pixels_fit(picture, SurfaceFit::Fill),
+        ),
+        None => mark,
+    }
+}
+
+/// A round identity mark: initials on the chat's own muted hue, or a person or group glyph when
+/// the name has no letters. `seed` is the chat's address, so the colour never changes.
+fn identity_mark(t: &Theme, seed: &str, name: &str, group: bool, size: f32) -> El {
+    let (fill, ink) = (identity(seed, t.dark), identity_ink(seed, t.dark));
+    let letters = initials(name);
+    let mark = if letters.is_empty() {
+        icon(if group { &USERS } else { &USER }, (size * 0.45).round()).color(ink)
+    } else {
+        text(letters)
+            .font(t.font((size * 0.36).round().max(10.0), 500.0))
+            .color(ink)
+    };
+    row()
+        .size(size, size)
+        .radius(size / 2.0)
+        .center()
+        .fill(fill)
+        .child(mark)
+        .a11y_hidden()
+}
+
+/// The delivery mark on a message this account sent.
+pub fn status_mark(t: &Theme, status: Status, size: f32) -> El {
+    let (glyph, ink) = match status {
+        Status::Pending => (&CLOCK, t.text_3),
+        Status::Sent => (&CHECK, t.text_3),
+        Status::Delivered => (&CHECK_CHECK, t.text_3),
+        Status::Read => (&CHECK_CHECK, t.text),
+        Status::Failed => (&ALERT, t.k.c.danger.fg),
+    };
+    icon(glyph, size).color(ink).a11y_hidden()
+}
+
+/// What a delivery mark says, for assistive technology.
+pub fn status_words(status: Status) -> &'static str {
+    match status {
+        Status::Pending => "Sending",
+        Status::Sent => "Sent",
+        Status::Delivered => "Delivered",
+        Status::Read => "Read",
+        Status::Failed => "Not sent",
+    }
+}

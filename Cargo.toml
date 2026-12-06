@@ -1,0 +1,56 @@
+[package]
+name = "whatsapp-rune"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+# Rune is pre-release: one `dev` rev (2026-12-06) for every Rune crate and every patch below.
+rune = { git = "https://github.com/anomalyco/rune", rev = "f7c0022ed5498c7d46630a1e49338fd984887eb2", features = ["native-file-dialog"] }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "f7c0022ed5498c7d46630a1e49338fd984887eb2" }
+rune-notify = { git = "https://github.com/anomalyco/rune", rev = "f7c0022ed5498c7d46630a1e49338fd984887eb2" }
+
+# The unofficial WhatsApp Web multi-device client.
+whatsapp-rust = { version = "0.8", default-features = false, features = [
+    "sqlite-storage-bundled",
+    "tokio-transport",
+    "tokio-native",
+    "ureq-client",
+] }
+tokio = { version = "1", features = ["fs", "rt-multi-thread", "sync", "time", "macros"] }
+qrcode = { version = "0.14", default-features = false }
+chrono = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+base64 = "0.22"
+# Thumbnails for photos this app sends, and profile pictures fetched over HTTPS.
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
+ureq = "3"
+
+[features]
+# Live Rust editing through Rune's scripts/rune-hot.
+hot = ["rune/hot"]
+# Headless flags (--snap, --tree, --script) in release builds; debug builds always have them.
+tooling = ["rune/tooling"]
+
+# Rune's root [patch.crates-io] at the same rev; a dependency's patches don't reach this workspace.
+[patch.crates-io]
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "f7c0022ed5498c7d46630a1e49338fd984887eb2" }
+naga = { git = "https://github.com/anomalyco/rune", rev = "f7c0022ed5498c7d46630a1e49338fd984887eb2" }
+winit = { git = "https://github.com/anomalyco/rune", rev = "f7c0022ed5498c7d46630a1e49338fd984887eb2" }
+sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "f7c0022ed5498c7d46630a1e49338fd984887eb2" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "f7c0022ed5498c7d46630a1e49338fd984887eb2" }
+accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "f7c0022ed5498c7d46630a1e49338fd984887eb2" }
+accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "f7c0022ed5498c7d46630a1e49338fd984887eb2" }
+accesskit_unix = { git = "https://github.com/anomalyco/rune", rev = "f7c0022ed5498c7d46630a1e49338fd984887eb2" }
+accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "f7c0022ed5498c7d46630a1e49338fd984887eb2" }
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
+[profile.release]
+codegen-units = 16
+incremental = true

@@ -1,0 +1,460 @@
+//! The sidebar: nothing but the conversations, a quiet search row above them and the account
+//! row below, whose menu holds what belongs to the account.
+
+use rune::{El, Key, KeyEvent, Tx, col, icon, row, text};
+use rune_kit::shell::{Sidebar, SidebarRow};
+use rune_kit::{Menu, MenuItem, Placement, TextInput};
+
+use super::parts::{self, avatar, status_mark};
+use super::theme::Theme;
+use crate::backend::Command;
+use crate::model::{self, Chat, Finding, State};
+
+const ROW: f32 = 60.0;
+
+pub fn sidebar(s: &State, t: &Theme, layer: &mut Vec<El>) -> El {
+    let k = &t.k;
+    let chats = s.visible();
+    let (contacts, number) = (s.contacts(), s.number());
+    let mut sb = Sidebar::new()
+        .label("Chats")
+        .inset(0.0)
+        .header_gap(4.0)
+        .header_padding(0.0, 10.0)
+        .row_gap(2.0)
+        .header(search(s, t));
+    if chats.is_empty() && contacts.is_empty() && number.is_none() {
+        let note = if !s.search.text.trim().is_empty() {
+            "Nothing matches"
+        } else if s.online {
+            "No chats yet"
+        } else {
+            "Loading chats"
+        };
+        sb = sb.child(
+            text(note)
+                .key("no-chats")
+                .font(t.font(13.0, 400.0))
+                .color(t.text_3)
+                .px(10.0)
+                .py(8.0),
+        );
+    }
+    for chat in chats {
+        sb = sb.child(chat_row(s, chat, t));
+    }
+    // People a search finds who have no chat yet, and a number to start one with.
+    if !contacts.is_empty() {
+        sb = sb.child(
+            text("Contacts")
+                .key("contacts")
+                .font(t.font(12.0, 400.0))
+                .color(t.text_3)
+                .px(10.0)
+                .pt(12.0)
+                .pb(4.0),
+        );
+    }
+    for (id, name) in contacts {
+        let line = format!("+{}", model::user_part(id));
+        sb = sb.child(person_row(s, t, format!("contact-{id}"), id, name, line));
+    }
+    if let Some(number) = number {
+        sb = sb.child(number_row(s, t, number));
+    }
+    sb.footer(account(s, t, layer)).build(k)
+}
+
+/// A row for someone there is no chat with yet. Pressing it starts one.
+fn person_row(s: &State, t: &Theme, key: String, id: &str, name: &str, line: String) -> El {
+    let start = id.to_owned();
+    t.k.interactive(
+        row()
+            .key(key)
+            .role("listitem")
+            .label(format!("{name}, {line}"))
+            .w_full()
+            .h(ROW)
+            .px(10.0)
+            .gap(10.0)
+            .center_y()
+            .radius(10.0)
+            .focusable(true)
+            .child(avatar(s, t, id, name, false, 40.0))
+            .child(
+                col()
+                    .grow(1.0)
+                    .shrink()
+                    .min_w(0.0)
+                    .gap(3.0)
+                    .a11y_hidden()
+                    .child(
+                        text(name.to_owned())
+                            .font(t.font(14.0, 500.0))
+                            .color(t.text)
+                            .truncate(),
+                    )
+                    .child(
+                        text(line)
+                            .font(t.numeric(13.0, 400.0))
+                            .color(t.text_2)
+                            .truncate(),
+                    ),
+            ),
+    )
+    .on_press_tx(move |s: &mut State, tx: &mut Tx| {
+        s.start_chat(&start);
+        tx.scroll_to_bottom_instant("messages");
+    })
+}
+
+/// A typed phone number: pressing it asks WhatsApp whether the number is there.
+fn number_row(s: &State, t: &Theme, number: String) -> El {
+    let shown = format!("+{number}");
+    let (line, pressable) = match &s.finding {
+        Some(Finding::Looking(n)) if *n == number => ("Looking", false),
+        Some(Finding::Missing(n)) if *n == number => ("Not on WhatsApp", false),
+        _ => ("Start a chat", true),
+    };
+    let mut r = row()
+        .key("number")
+        .role("listitem")
+        .label(format!("{shown}, {line}"))
+        .w_full()
+        .h(ROW)
+        .px(10.0)
+        .gap(10.0)
+        .center_y()
+        .radius(10.0)
+        .focusable(pressable)
+        .child(
+            row()
+                .size(40.0, 40.0)
+                .radius(20.0)
+                .center()
+                .fill(t.hover)
+                .child(icon(&parts::PLUS, 18.0).color(t.text_2))
+                .a11y_hidden(),
+        )
+        .child(
+            col()
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .gap(3.0)
+                .a11y_hidden()
+                .child(
+                    text(shown)
+                        .font(t.numeric(14.0, 500.0))
+                        .color(t.text)
+                        .truncate(),
+                )
+                .child(
+                    text(line)
+                        .key("number-line")
+                        .font(t.font(13.0, 400.0))
+                        .color(t.text_2)
+                        .truncate(),
+                ),
+        );
+    if pressable {
+        r =
+            t.k.interactive(r)
+                .on_press(move |s: &mut State| s.find(number.clone()));
+    }
+    r
+}
+
+/// Search is a quiet row shaped like a list item until it's in use; then it's a field.
+fn search(s: &State, t: &Theme) -> El {
+    let k = &t.k;
+    if !s.searching {
+        // The row finds a chat; the plus at its end starts one. Both open the same field.
+        let new = k
+            .interactive(
+                row()
+                    .key("new-chat")
+                    .role("button")
+                    .label("New chat")
+                    .size(34.0, 34.0)
+                    .radius(8.0)
+                    .center()
+                    .focusable(true)
+                    .child(icon(&parts::PLUS, 16.0).color(t.text_2)),
+            )
+            .on_press(|s: &mut State| s.open_search());
+        return row()
+            .key("search-row")
+            .w_full()
+            .gap(2.0)
+            .center_y()
+            .child(
+                SidebarRow::new("Search")
+                    .icon(&parts::SEARCH)
+                    .detail("⌘K")
+                    .height(34.0)
+                    .on_select(|s: &mut State, _: &mut Tx| s.open_search())
+                    .build(k)
+                    .key("search")
+                    .grow(1.0)
+                    .min_w(0.0),
+            )
+            .child(new);
+    }
+    TextInput::new(&s.search)
+        .placeholder("Name or number")
+        .label("Search chats or start one")
+        .leading_icon(&parts::SEARCH)
+        .height(34.0)
+        .width(None)
+        .on_edit(|s: &mut State| &mut s.search)
+        .on_key(|s: &mut State, ev: &KeyEvent, _: &mut Tx| {
+            if ev.key == Key::Escape {
+                s.close_search();
+                return true;
+            }
+            false
+        })
+        .on_submit(|s: &mut State, tx: &mut Tx| {
+            // The first thing the search shows: a chat, a contact, or the number typed.
+            let chat = s.visible().first().map(|c| c.id.clone());
+            let contact = s.contacts().first().map(|(id, _)| (*id).to_owned());
+            if let Some(first) = chat {
+                s.select(&first);
+                s.close_search();
+            } else if let Some(first) = contact {
+                s.start_chat(&first);
+            } else if let Some(number) = s.number() {
+                s.find(number);
+                return;
+            }
+            tx.scroll_to_bottom_instant("messages");
+        })
+        .on_blur(|s: &mut State, _: &mut Tx| {
+            if s.search.text.trim().is_empty() {
+                s.close_search();
+            }
+        })
+        .build(k)
+        .key("search")
+}
+
+fn chat_row(s: &State, chat: &Chat, t: &Theme) -> El {
+    let k = &t.k;
+    let name = s.chat_name(chat);
+    let selected = s.selected.as_deref() == Some(chat.id.as_str());
+    let unread = chat.unread > 0;
+    let last = chat.last();
+
+    let (preview, mark) = match (&chat.typing, last) {
+        (Some((who, _)), _) if chat.is_group() => (format!("{} is typing", s.person(who)), None),
+        (Some(_), _) => ("Typing".to_owned(), None),
+        (None, Some(m)) if m.from_me => (m.preview(), Some(m.status)),
+        (None, Some(m)) => match &m.sender {
+            Some(sender) if chat.is_group() => (
+                format!("{}: {}", first_name(&s.person(sender)), m.preview()),
+                None,
+            ),
+            _ => (m.preview(), None),
+        },
+        (None, None) => (String::new(), None),
+    };
+    let time = last.map(|m| s.clock.brief(m.ts)).unwrap_or_default();
+
+    let mut said = format!("{name}, {preview}, {time}");
+    if unread {
+        said.push_str(&format!(", {} unread", chat.unread));
+    }
+
+    let line1 = row()
+        .key("line1")
+        .w_full()
+        .gap(8.0)
+        .center_y()
+        .child(
+            text(name.clone())
+                .key("name")
+                .font(t.font(14.0, 500.0))
+                .color(t.text)
+                .truncate()
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0),
+        )
+        .child(
+            text(time)
+                .key("time")
+                .font(t.numeric(12.0, 400.0))
+                .color(if unread { t.text } else { t.text_3 }),
+        );
+
+    let mut line2 = row().key("line2").w_full().gap(5.0).center_y();
+    if let Some(status) = mark {
+        line2 = line2.child(status_mark(t, status, 14.0));
+    }
+    line2 = line2.child(
+        text(preview)
+            .key("preview")
+            .font(t.font(13.0, 400.0))
+            .color(if unread { t.text } else { t.text_2 })
+            .truncate()
+            .grow(1.0)
+            .shrink()
+            .min_w(0.0),
+    );
+    if unread {
+        let count = if chat.unread > 99 {
+            "99+".to_owned()
+        } else {
+            chat.unread.to_string()
+        };
+        line2 = line2.child(
+            row()
+                .key("unread")
+                .h(18.0)
+                .min_w(18.0)
+                .px(5.0)
+                .center()
+                .radius(9.0)
+                .fill(t.primary)
+                .child(
+                    text(count)
+                        .font(t.numeric(11.0, 500.0))
+                        .color(t.primary_ink),
+                ),
+        );
+    }
+
+    let id = chat.id.clone();
+    let mut r = row()
+        .key(format!("chat-{}", chat.id))
+        .label(said)
+        .w_full()
+        .h(ROW)
+        .px(10.0)
+        .gap(10.0)
+        .center_y()
+        .radius(10.0)
+        .focusable(true)
+        .focus_selected(selected)
+        .child(avatar(s, t, &chat.id, &name, chat.is_group(), 40.0))
+        .child(
+            col()
+                .key("lines")
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .gap(3.0)
+                .child(line1)
+                .child(line2)
+                .a11y_hidden(),
+        );
+    r = k.interactive(r);
+    if selected {
+        r = r.fill(t.selected);
+    }
+    r.on_press_tx(move |s: &mut State, tx: &mut Tx| {
+        s.select(&id);
+        tx.scroll_to_bottom_instant("messages");
+    })
+    .role("listitem")
+}
+
+fn first_name(name: &str) -> &str {
+    name.split_whitespace().next().unwrap_or(name)
+}
+
+/// The account row and its menu: the only place account-level actions live.
+fn account(s: &State, t: &Theme, layer: &mut Vec<El>) -> El {
+    let k = &t.k;
+    let (id, name) = s.me.clone().unwrap_or_default();
+    let name = if name.trim().is_empty() {
+        format!("+{}", model::user_part(&id))
+    } else {
+        name
+    };
+    let line = match s.problem {
+        Some(problem) => problem.to_owned(),
+        None if s.online => format!("+{}", model::user_part(&id)),
+        None => "Connecting".to_owned(),
+    };
+    let open = s.menu == Some(model::Menu::Profile);
+    let mut trigger = row()
+        .key("account")
+        .label(format!("{name}, account"))
+        .role("button")
+        .w_full()
+        .h(48.0)
+        .px(10.0)
+        .gap(10.0)
+        .center_y()
+        .radius(10.0)
+        .focusable(true)
+        .child(avatar(s, t, &id, &name, false, 28.0))
+        .child(
+            col()
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .gap(1.0)
+                .a11y_hidden()
+                .child(
+                    text(name)
+                        .key("me")
+                        .font(t.font(13.0, 500.0))
+                        .color(t.text)
+                        .truncate(),
+                )
+                .child(
+                    text(line)
+                        .key("me-line")
+                        .font(t.numeric(12.0, 400.0))
+                        .color(t.text_3)
+                        .truncate(),
+                ),
+        )
+        .child(icon(&parts::CHEVRONS, 14.0).color(t.text_3).a11y_hidden());
+    trigger = k.interactive(trigger);
+    if open {
+        trigger = trigger.fill(t.selected);
+    }
+    let trigger = trigger.on_press(|s: &mut State| {
+        s.menu = if s.menu.is_some() {
+            None
+        } else {
+            Some(model::Menu::Profile)
+        }
+    });
+    Menu::new("account-menu")
+        .label("Account")
+        .trigger(trigger)
+        .placement(Placement::TopStart)
+        .min_width(200.0)
+        .surface_fill(t.popover)
+        .item(
+            MenuItem::new("Log out")
+                .key("log-out")
+                .icon(&parts::LOG_OUT)
+                .danger(true)
+                .on_select(|s: &mut State| {
+                    s.menu = None;
+                    s.send(Command::Logout);
+                }),
+        )
+        .open(open)
+        .on_close(|s: &mut State| s.menu = None)
+        .build(k, layer)
+}
+
+impl State {
+    pub fn open_search(&mut self) {
+        self.searching = true;
+        self.search.focused = true;
+    }
+
+    pub fn close_search(&mut self) {
+        self.searching = false;
+        self.search.clear();
+        self.finding = None;
+    }
+}
