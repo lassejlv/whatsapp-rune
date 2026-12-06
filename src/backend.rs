@@ -1943,7 +1943,7 @@ impl Session {
                     sender_name: info.push_name.clone().filter(|n| !n.trim().is_empty()),
                     kind,
                     text,
-                    ts: info.message_timestamp.unwrap_or(0) as i64,
+                    ts: unix_secs(info.message_timestamp.unwrap_or(0)),
                     status,
                     media,
                     quote: self.quote(message).await,
@@ -1998,6 +1998,15 @@ impl Session {
             self.want(chat, false);
         }
     }
+}
+
+/// The latest time a message may claim: the end of year 9999. Later ones are garbage, and
+/// would overflow as milliseconds (an earlier-messages request asks in milliseconds).
+const LATEST: u64 = 253_402_300_799;
+
+/// A timestamp from WhatsApp, in Unix seconds, kept to a sane range.
+fn unix_secs(ts: u64) -> i64 {
+    ts.min(LATEST) as i64
 }
 
 /// When a mute ends, in Unix seconds. WhatsApp gives it in seconds or milliseconds, and a
@@ -2248,6 +2257,13 @@ mod tests {
             }) => (kind, text, detail.map(|d| *d)),
             _ => panic!("not a new message"),
         }
+    }
+
+    #[test]
+    fn a_timestamp_out_of_range_is_clamped() {
+        assert_eq!(unix_secs(1_700_000_000), 1_700_000_000);
+        assert_eq!(unix_secs(u64::MAX), LATEST as i64);
+        assert!(unix_secs(u64::MAX).checked_mul(1000).is_some());
     }
 
     #[test]
