@@ -2261,6 +2261,12 @@ impl State {
 
     /// Forgets the account after a logout.
     pub fn reset(&mut self) {
+        // The logged-out account's notifications go too, posted or still waiting.
+        let posted: Vec<&str> = self.chats.keys().map(String::as_str).collect();
+        if !posted.is_empty() {
+            rune_notify::remove(&posted);
+        }
+        self.notes.clear();
         self.chats.clear();
         self.order.clear();
         self.names.clear();
@@ -2285,6 +2291,7 @@ impl State {
         self.menu = None;
         self.online = false;
         self.link = Link::Starting;
+        self.sync_badge();
     }
 }
 
@@ -2409,5 +2416,18 @@ mod tests {
         });
         assert!(!state.aliases.contains_key("c@s.whatsapp.net"));
         assert_eq!(state.aliases["b@lid"], "c@s.whatsapp.net");
+    }
+
+    #[test]
+    fn a_logout_forgets_waiting_notifications() {
+        let mut state = linked();
+        state.notes.push(Note {
+            chat: ASTRID.into(),
+            title: "Astrid".into(),
+            body: "Hej".into(),
+        });
+        state.reset();
+        assert!(state.notes.is_empty());
+        assert_eq!(state.badge_total(), 0);
     }
 }
