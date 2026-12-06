@@ -2,7 +2,7 @@
 //! WhatsApp connection emits updates, the store logs them, and [`State::apply`] folds them in,
 //! so a restart replays the same events the live session saw.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 
 use rune::{Pixels, TextEdit, Tx};
@@ -36,6 +36,15 @@ impl Status {
             Status::Sent => 2,
             Status::Delivered => 3,
             Status::Read => 4,
+        }
+    }
+
+    /// Moves `current` to `status` unless that would go backwards: receipts arrive out of
+    /// order, and a read message never goes back to delivered. A failed one can be sent again.
+    fn raise(current: &mut Status, status: Status) {
+        if status.rank() > current.rank() || status == Status::Failed && *current == Status::Pending
+        {
+            *current = status;
         }
     }
 }
@@ -418,6 +427,9 @@ pub struct Note {
 /// now: it counts as unread without a notification.
 const RECENT: i64 = 120;
 
+/// How many receipts for messages not seen yet are kept, waiting for [`Update::Sent`].
+const RECEIPTS_KEPT: usize = 256;
+
 /// The prefix of temporary files written from pasted clipboard images.
 pub const PASTED_PREFIX: &str = "pasted-";
 
@@ -639,6 +651,9 @@ pub struct State {
     pub playing: Option<(String, rune::Player)>,
     /// The chat whose earlier messages the phone was asked for.
     pub earlier: Option<ChatId>,
+    /// The time of the first message when earlier ones were asked for: the answer holds only
+    /// messages from before it.
+    earlier_than: i64,
     /// A file is being dragged over the conversation.
     pub dropping: bool,
     /// Messages to notify about, until [`State::apply_all`] hands them to the system.
@@ -652,6 +667,9 @@ pub struct State {
     /// Wakes the window when a picture is decoded or a sound changes; set once it exists.
     wake: std::sync::Arc<std::sync::OnceLock<rune::Waker>>,
     next_local: u64,
+    /// Receipts for ids no message has yet, by chat, oldest first: a receipt for a server id
+    /// can come before [`Update::Sent`] gives the local copy that id.
+    receipts: VecDeque<(ChatId, String, Status)>,
 }
 
 impl State {
@@ -699,8 +717,10 @@ impl State {
             opening: None,
             playing: None,
             earlier: None,
+            earlier_than: 0,
             dropping: false,
             next_local: 0,
+            receipts: VecDeque::new(),
         }
     }
 
@@ -892,7 +912,11 @@ impl State {
                     self.learn_sender(message);
                 }
                 // The answer to "earlier messages" that brings nothing new was the last one.
-                let asked = self.earlier.as_deref() == Some(chat.as_str());
+                // Other history for the chat may come meanwhile; only a batch from before the
+                // first message that was shown is taken for the answer.
+                let asked = self.earlier.as_deref() == Some(chat.as_str())
+                    && !messages.is_empty()
+                    && messages.iter().all(|m| m.ts <= self.earlier_than);
                 if asked {
                     self.earlier = None;
                 }
@@ -969,7 +993,9 @@ impl State {
                         false
                     }
                 };
+                self.early_receipts(&chat, &id);
                 self.pictures.rename(&local, &id);
+                self.rename_message(&local, &id);
                 if merged {
                     self.refresh_picture(&chat, &id);
                 }
@@ -977,16 +1003,18 @@ impl State {
             Update::Status { chat, ids, status } => {
                 let chat = self.canon(chat);
                 let c = self.chat(&chat);
+                let mut early = Vec::new();
                 for id in ids {
-                    if let Some(m) = c.find(&id).filter(|m| m.from_me) {
-                        // Receipts arrive out of order; a read message never goes back to
-                        // delivered. A failed one can be sent again.
-                        if status.rank() > m.status.rank()
-                            || status == Status::Failed && m.status == Status::Pending
-                        {
-                            m.status = status;
+                    if c.ids.contains(&id) {
+                        if let Some(m) = c.find(&id).filter(|m| m.from_me) {
+                            Status::raise(&mut m.status, status);
                         }
+                    } else {
+                        early.push(id);
                     }
+                }
+                for id in early {
+                    self.keep_receipt(&chat, id, status);
                 }
             }
             Update::Read { chat } => {
@@ -1068,8 +1096,78 @@ impl State {
         }
     }
 
+    /// A message took its server id: what was kept under its local one follows it.
+    fn rename_message(&mut self, local: &str, id: &str) {
+        if local == id {
+            return;
+        }
+        if self.fetching.remove(local) {
+            self.fetching.insert(id.to_owned());
+        }
+        if self.gone.remove(local) {
+            self.gone.insert(id.to_owned());
+        }
+        if self.opening.as_deref() == Some(local) {
+            self.opening = Some(id.to_owned());
+        }
+        if let Some((playing, _)) = &mut self.playing
+            && playing == local
+        {
+            *playing = id.to_owned();
+        }
+        if let Some(editing) = &mut self.editing
+            && editing.id == local
+        {
+            editing.id = id.to_owned();
+        }
+    }
+
+    /// Keeps a receipt for a message that isn't here yet, the furthest one per message.
+    fn keep_receipt(&mut self, chat: &str, id: String, status: Status) {
+        if let Some((_, _, kept)) = self
+            .receipts
+            .iter_mut()
+            .find(|(c, i, _)| c == chat && *i == id)
+        {
+            Status::raise(kept, status);
+            return;
+        }
+        if self.receipts.len() >= RECEIPTS_KEPT {
+            self.receipts.pop_front();
+        }
+        self.receipts.push_back((chat.to_owned(), id, status));
+    }
+
+    /// A message got its server id: the receipts that came for that id first apply now.
+    fn early_receipts(&mut self, chat: &str, id: &str) {
+        let mut statuses = Vec::new();
+        self.receipts.retain(|(c, i, status)| {
+            let mine = c == chat && i == id;
+            if mine {
+                statuses.push(*status);
+            }
+            !mine
+        });
+        if statuses.is_empty() {
+            return;
+        }
+        if let Some(m) = self
+            .chats
+            .get_mut(chat)
+            .and_then(|c| c.find(id))
+            .filter(|m| m.from_me)
+        {
+            for status in statuses {
+                Status::raise(&mut m.status, status);
+            }
+        }
+    }
+
     /// Moves everything kept under `from` to `to`: its chat, its name, and every mention.
     fn alias(&mut self, from: String, to: String) {
+        // `to` may itself have become another address's: everything goes to where it points,
+        // and an alias that leads back to `from` would make a loop.
+        let to = self.canon(to);
         if from == to || self.aliases.get(&from) == Some(&to) {
             return;
         }
@@ -2051,7 +2149,9 @@ impl State {
             from_me: first.from_me,
             ts: first.ts,
         };
-        self.earlier = Some(chat.id.clone());
+        let (asked, than) = (chat.id.clone(), first.ts);
+        self.earlier = Some(asked);
+        self.earlier_than = than;
         self.send(command);
     }
 
@@ -2161,6 +2261,12 @@ impl State {
 
     /// Forgets the account after a logout.
     pub fn reset(&mut self) {
+        // The logged-out account's notifications go too, posted or still waiting.
+        let posted: Vec<&str> = self.chats.keys().map(String::as_str).collect();
+        if !posted.is_empty() {
+            rune_notify::remove(&posted);
+        }
+        self.notes.clear();
         self.chats.clear();
         self.order.clear();
         self.names.clear();
@@ -2172,6 +2278,7 @@ impl State {
         self.opening = None;
         self.playing = None;
         self.earlier = None;
+        self.receipts.clear();
         self.me = None;
         self.selected = None;
         self.draft = TextEdit::new("");
@@ -2184,11 +2291,143 @@ impl State {
         self.menu = None;
         self.online = false;
         self.link = Link::Starting;
+        self.sync_badge();
     }
 }
 
 impl Drop for State {
     fn drop(&mut self) {
         self.clear_staged();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sample::{ASTRID, linked};
+
+    /// Sends "Hej" in Astrid's chat and returns its local id.
+    fn send_hej(state: &mut State) -> String {
+        state.select(ASTRID);
+        state.draft = TextEdit::new("Hej");
+        state.send_draft();
+        state.chats[ASTRID].last().expect("a message").id.clone()
+    }
+
+    fn sent(state: &mut State, local: &str, id: &str) {
+        let ts = state.clock.now;
+        state.apply(Update::Sent {
+            chat: ASTRID.into(),
+            local: local.into(),
+            id: id.into(),
+            ts,
+        });
+    }
+
+    fn status(state: &mut State, id: &str, status: Status) {
+        state.apply(Update::Status {
+            chat: ASTRID.into(),
+            ids: vec![id.into()],
+            status,
+        });
+    }
+
+    #[test]
+    fn a_receipt_before_the_server_id_is_kept_until_it_comes() {
+        let mut state = linked();
+        let local = send_hej(&mut state);
+        status(&mut state, "3EB0EARLY", Status::Read);
+        status(&mut state, "3EB0EARLY", Status::Delivered);
+        sent(&mut state, &local, "3EB0EARLY");
+        let m = state.chats[ASTRID].message("3EB0EARLY").expect("renamed");
+        assert_eq!(m.status, Status::Read, "the furthest receipt wins");
+        assert!(state.receipts.is_empty());
+    }
+
+    #[test]
+    fn kept_receipts_are_bounded() {
+        let mut state = linked();
+        for n in 0..RECEIPTS_KEPT + 10 {
+            status(&mut state, &format!("unknown-{n}"), Status::Delivered);
+        }
+        assert_eq!(state.receipts.len(), RECEIPTS_KEPT);
+    }
+
+    #[test]
+    fn other_history_while_earlier_messages_are_asked_for_leaves_the_request() {
+        let mut state = linked();
+        state.select(ASTRID);
+        state.load_earlier();
+        let first = state.chats[ASTRID].messages[0].clone();
+        let last = state.chats[ASTRID].last().expect("a message").clone();
+        // Sync traffic that brings nothing new is not the answer.
+        state.apply(Update::History {
+            chat: ASTRID.into(),
+            messages: vec![last],
+        });
+        assert_eq!(state.earlier.as_deref(), Some(ASTRID));
+        assert!(!state.chats[ASTRID].complete);
+        // The answer that brings nothing new was the last one.
+        state.apply(Update::History {
+            chat: ASTRID.into(),
+            messages: vec![first],
+        });
+        assert!(state.earlier.is_none());
+        assert!(state.chats[ASTRID].complete);
+    }
+
+    #[test]
+    fn what_is_kept_by_a_local_id_follows_the_server_id() {
+        let mut state = linked();
+        let local = send_hej(&mut state);
+        state.fetching.insert(local.clone());
+        state.gone.insert(local.clone());
+        state.opening = Some(local.clone());
+        state.editing = Some(Editing {
+            id: local.clone(),
+            saved: String::new(),
+        });
+        sent(&mut state, &local, "3EB0RENAMED");
+        assert!(state.fetching.contains("3EB0RENAMED") && !state.fetching.contains(&local));
+        assert!(state.gone.contains("3EB0RENAMED") && !state.gone.contains(&local));
+        assert_eq!(state.opening.as_deref(), Some("3EB0RENAMED"));
+        assert_eq!(
+            state.editing.as_ref().map(|e| e.id.as_str()),
+            Some("3EB0RENAMED")
+        );
+    }
+
+    #[test]
+    fn an_alias_to_an_aliased_address_goes_to_where_that_points() {
+        let mut state = linked();
+        state.apply(Update::Alias {
+            from: "b@lid".into(),
+            to: "c@s.whatsapp.net".into(),
+        });
+        state.apply(Update::Alias {
+            from: "a@lid".into(),
+            to: "b@lid".into(),
+        });
+        assert_eq!(state.aliases["a@lid"], "c@s.whatsapp.net");
+        // An alias back to where an address already leads changes nothing.
+        state.apply(Update::Alias {
+            from: "c@s.whatsapp.net".into(),
+            to: "b@lid".into(),
+        });
+        assert!(!state.aliases.contains_key("c@s.whatsapp.net"));
+        assert_eq!(state.aliases["b@lid"], "c@s.whatsapp.net");
+    }
+
+    #[test]
+    fn a_logout_forgets_waiting_notifications() {
+        let mut state = linked();
+        state.notes.push(Note {
+            chat: ASTRID.into(),
+            title: "Astrid".into(),
+            body: "Hej".into(),
+        });
+        state.reset();
+        assert!(state.notes.is_empty());
+        assert_eq!(state.badge_total(), 0);
     }
 }
