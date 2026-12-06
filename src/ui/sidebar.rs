@@ -1,7 +1,7 @@
 //! The sidebar: nothing but the conversations, a quiet search row above them and the account
 //! row below, whose menu holds what belongs to the account.
 
-use rune::{El, Key, KeyEvent, Tx, col, icon, row, text};
+use rune::{El, Key, KeyEvent, PointerPress, PopupItem, PopupMenu, Tx, col, icon, row, text};
 use rune_kit::shell::{Sidebar, SidebarRow};
 use rune_kit::{Menu, MenuItem, Placement, TextInput};
 
@@ -11,6 +11,9 @@ use crate::backend::Command;
 use crate::model::{self, Chat, Finding, State};
 
 const ROW: f32 = 60.0;
+/// How long the mute choices in a chat's menu last, in seconds.
+const EIGHT_HOURS: i64 = 8 * 60 * 60;
+const ONE_WEEK: i64 = 7 * 24 * 60 * 60;
 
 pub fn sidebar(s: &State, t: &Theme, layer: &mut Vec<El>) -> El {
     let k = &t.k;
@@ -265,6 +268,9 @@ fn chat_row(s: &State, chat: &Chat, t: &Theme) -> El {
     if unread {
         said.push_str(&format!(", {} unread", chat.unread));
     }
+    if chat.is_pinned() {
+        said.push_str(", pinned");
+    }
 
     let line1 = row()
         .key("line1")
@@ -324,8 +330,17 @@ fn chat_row(s: &State, chat: &Chat, t: &Theme) -> El {
                 ),
         );
     }
+    if chat.is_pinned() {
+        line2 = line2.child(
+            icon(&parts::PINNED, 14.0)
+                .key("pinned")
+                .color(t.text_3)
+                .a11y_hidden(),
+        );
+    }
 
     let id = chat.id.clone();
+    let menu_id = chat.id.clone();
     let mut r = row()
         .key(format!("chat-{}", chat.id))
         .label(said)
@@ -357,7 +372,59 @@ fn chat_row(s: &State, chat: &Chat, t: &Theme) -> El {
         s.select(&id);
         tx.scroll_to_bottom_instant("messages");
     })
+    .on_secondary_press(move |s: &mut State, at: PointerPress, tx: &mut Tx| {
+        chat_menu(s, &menu_id, at, tx)
+    })
     .role("listitem")
+}
+
+/// The menu a secondary press on a chat opens: pin, mute, read.
+fn chat_menu(s: &mut State, id: &str, at: PointerPress, tx: &mut Tx) {
+    let Some(chat) = s.chats.get(id) else {
+        return;
+    };
+    let now = s.clock.now;
+    let mut items = PopupMenu::new();
+    items = if chat.is_pinned() {
+        items.item(PopupItem::new("unpin", "Unpin"))
+    } else {
+        // WhatsApp keeps to a few pinned chats; a fourth is refused.
+        items.item(PopupItem::new("pin", "Pin").enabled(s.can_pin()))
+    };
+    items = if chat.is_muted(now) {
+        items.item(PopupItem::new("unmute", "Unmute"))
+    } else {
+        items.submenu(
+            "Mute",
+            PopupMenu::new()
+                .item(PopupItem::new("mute:8h", "8 hours"))
+                .item(PopupItem::new("mute:week", "1 week"))
+                .item(PopupItem::new("mute:always", "Always")),
+        )
+    };
+    if chat.unread > 0 {
+        items = items
+            .separator()
+            .item(PopupItem::new("read", "Mark as read"));
+    }
+    let id = id.to_owned();
+    tx.popup_menu(
+        items,
+        at,
+        move |s: &mut State, picked: Option<&str>, _: &mut Tx| {
+            let now = s.clock.now;
+            match picked {
+                Some("pin") => s.pin(&id, true),
+                Some("unpin") => s.pin(&id, false),
+                Some("mute:8h") => s.mute(&id, now + EIGHT_HOURS),
+                Some("mute:week") => s.mute(&id, now + ONE_WEEK),
+                Some("mute:always") => s.mute(&id, i64::MAX),
+                Some("unmute") => s.mute(&id, 0),
+                Some("read") => s.mark_read(&id),
+                _ => {}
+            }
+        },
+    );
 }
 
 fn first_name(name: &str) -> &str {
