@@ -520,7 +520,8 @@ async fn carry_out(
                 let mut updates = Vec::new();
                 let cleanup = match sent {
                     Some((id, media)) => {
-                        let replaced = media.is_some();
+                        // Only once the message points at a kept copy, not the original.
+                        let replaced = media.as_ref().is_some_and(|m| m.file != source);
                         if let Some(media) = media {
                             updates.push(Update::Media {
                                 chat: chat.clone(),
@@ -812,8 +813,12 @@ async fn attach(
         return None;
     }
     // A copy stays in the media folder, so the message still opens if the original moves.
+    // If the copy can't be written, the message keeps pointing at the original.
     let kept = format!("{}.{}", files::safe(&message.id), out.ext);
-    let _ = tokio::fs::write(shared.folders.media.join(&kept), &out.bytes).await;
+    let kept = match tokio::fs::write(shared.folders.media.join(&kept), &out.bytes).await {
+        Ok(()) => Some(kept),
+        Err(_) => media.file.clone(),
+    };
 
     let kind_of = match kind {
         Kind::Photo => MediaType::Image,
@@ -837,7 +842,7 @@ async fn attach(
         secs: media.secs,
         name: media.name.clone(),
         thumb: out.thumb.as_deref().map(to_base64),
-        file: Some(kept),
+        file: kept,
     };
     let caption = Some(message.text.clone()).filter(|t| !t.is_empty());
     let context = context.map(Box::new);
