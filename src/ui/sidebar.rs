@@ -364,20 +364,34 @@ fn first_name(name: &str) -> &str {
     name.split_whitespace().next().unwrap_or(name)
 }
 
+/// The account row's name and second line. Until the own account is known there is no
+/// number to show, so it reads as connecting rather than a bare "+".
+fn account_words(
+    me: Option<&(String, String)>,
+    problem: Option<&str>,
+    online: bool,
+) -> (String, String) {
+    let number = me
+        .map(|(id, _)| model::user_part(id))
+        .filter(|n| !n.is_empty())
+        .map(|n| format!("+{n}"));
+    let name = match me {
+        Some((_, name)) if !name.trim().is_empty() => name.clone(),
+        _ => number.clone().unwrap_or_else(|| "WhatsApp".to_owned()),
+    };
+    let line = match (problem, number) {
+        (Some(problem), _) => problem.to_owned(),
+        (None, Some(number)) if online => number,
+        _ => "Connecting".to_owned(),
+    };
+    (name, line)
+}
+
 /// The account row and its menu: the only place account-level actions live.
 fn account(s: &State, t: &Theme, layer: &mut Vec<El>) -> El {
     let k = &t.k;
-    let (id, name) = s.me.clone().unwrap_or_default();
-    let name = if name.trim().is_empty() {
-        format!("+{}", model::user_part(&id))
-    } else {
-        name
-    };
-    let line = match s.problem {
-        Some(problem) => problem.to_owned(),
-        None if s.online => format!("+{}", model::user_part(&id)),
-        None => "Connecting".to_owned(),
-    };
+    let (id, _) = s.me.clone().unwrap_or_default();
+    let (name, line) = account_words(s.me.as_ref(), s.problem, s.online);
     let open = s.menu == Some(model::Menu::Profile);
     let mut trigger = row()
         .key("account")
@@ -456,5 +470,30 @@ impl State {
         self.searching = false;
         self.search.clear();
         self.finding = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::account_words;
+
+    #[test]
+    fn the_account_row_reads_as_connecting_until_the_account_is_known() {
+        let words = |me: Option<(&str, &str)>, online| {
+            let me = me.map(|(a, b)| (a.to_owned(), b.to_owned()));
+            account_words(me.as_ref(), None, online)
+        };
+        assert_eq!(words(None, false), ("WhatsApp".into(), "Connecting".into()));
+        assert_eq!(words(None, true), ("WhatsApp".into(), "Connecting".into()));
+        let me = Some(("4512345678:3@s.whatsapp.net", "Astrid"));
+        assert_eq!(words(me, true), ("Astrid".into(), "+4512345678".into()));
+        assert_eq!(words(me, false), ("Astrid".into(), "Connecting".into()));
+        let unnamed = Some(("4512345678@s.whatsapp.net", " "));
+        assert_eq!(
+            words(unnamed, true),
+            ("+4512345678".into(), "+4512345678".into())
+        );
+        let gone = account_words(None, Some("Logged out"), false);
+        assert_eq!(gone.1, "Logged out");
     }
 }

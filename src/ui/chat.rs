@@ -932,6 +932,15 @@ fn strip(t: &Theme, key: &str, title: String, body: String) -> El {
         )
 }
 
+/// A chip's key: a hash of the whole path, so paths that differ only in punctuation or
+/// non-ASCII letters don't share one.
+fn path_key(path: &std::path::Path) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    path.hash(&mut h);
+    h.finish()
+}
+
 /// The files that go with the next message, above the field.
 fn staged(s: &State, t: &Theme) -> El {
     let mut strip = row()
@@ -946,10 +955,7 @@ fn staged(s: &State, t: &Theme) -> El {
         let glyph = kind_icon(file.kind).unwrap_or(&parts::FILE);
         strip = strip.child(
             row()
-                .key(format!(
-                    "file-{}",
-                    crate::files::safe(&file.path.to_string_lossy())
-                ))
+                .key(format!("file-{:016x}", path_key(&file.path)))
                 .h(30.0)
                 .pl(9.0)
                 .pr(2.0)
@@ -1107,4 +1113,21 @@ fn composer(s: &State, chat: &Chat, t: &Theme) -> El {
         .pt(4.0)
         .pb(16.0)
         .child(card)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::path_key;
+    use std::path::Path;
+
+    #[test]
+    fn staged_chips_are_keyed_by_the_whole_path() {
+        // These all mapped to "a_b.txt" when non-alphanumerics became "_".
+        let keys =
+            ["a b.txt", "a-b.txt", "a_b.txt", "a/b.txt", "aæb.txt"].map(|p| path_key(Path::new(p)));
+        for (i, a) in keys.iter().enumerate() {
+            assert!(keys[i + 1..].iter().all(|b| a != b));
+        }
+        assert_eq!(path_key(Path::new("a b.txt")), keys[0]);
+    }
 }

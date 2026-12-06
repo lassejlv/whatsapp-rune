@@ -2066,6 +2066,9 @@ impl State {
             Some(path) if matches!(kind, Kind::Voice | Kind::Audio) => {
                 self.toggle_sound(id, path, tx)
             }
+            Some(path) if crate::files::runs_code(&path) => {
+                let _ = tx.reveal_path(path);
+            }
             Some(path) => {
                 let _ = tx.open_path(path);
             }

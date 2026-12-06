@@ -25,19 +25,30 @@ pub struct Outgoing {
     pub h: u32,
     /// A small JPEG, for a photo.
     pub thumb: Option<Vec<u8>>,
+    /// What it goes as: the kind asked for, except that a photo which can't be decoded goes
+    /// as a document, since a photo message needs a size and a preview.
+    pub kind: Kind,
+    /// The file's own name, for a photo that goes as a document after all.
+    pub name: Option<String>,
 }
 
 /// Reads the file at `path` as a message of `kind`. A photo is drawn again as a JPEG, which
 /// leaves its metadata behind, unless it is an upright PNG no larger than [`LONGEST`]; that one
-/// goes as it is, less its metadata chunks.
+/// goes as it is, less its metadata chunks. A photo that doesn't decode goes as a document.
 pub fn outgoing(path: &Path, kind: Kind) -> Option<Outgoing> {
     let bytes = std::fs::read(path).ok()?;
     let ext = extension_of(path);
-    if kind == Kind::Photo
-        && let Some(photo) = photo(&bytes)
-    {
-        return Some(photo);
-    }
+    let (kind, name) = if kind == Kind::Photo {
+        match photo(&bytes) {
+            Some(photo) => return Some(photo),
+            None => (
+                Kind::Document,
+                path.file_name().map(|n| n.to_string_lossy().into_owned()),
+            ),
+        }
+    } else {
+        (kind, None)
+    };
     Some(Outgoing {
         mime: mime(&ext, kind).to_owned(),
         ext: if ext.is_empty() { "bin".into() } else { ext },
@@ -45,6 +56,8 @@ pub fn outgoing(path: &Path, kind: Kind) -> Option<Outgoing> {
         w: 0,
         h: 0,
         thumb: None,
+        kind,
+        name,
     })
 }
 
@@ -75,6 +88,8 @@ fn photo(original: &[u8]) -> Option<Outgoing> {
             w,
             h,
             thumb,
+            kind: Kind::Photo,
+            name: None,
         });
     }
     let scaled = fit(&picture, LONGEST);
@@ -85,6 +100,8 @@ fn photo(original: &[u8]) -> Option<Outgoing> {
         mime: "image/jpeg".into(),
         ext: "jpg".into(),
         thumb,
+        kind: Kind::Photo,
+        name: None,
     })
 }
 
@@ -132,6 +149,72 @@ fn jpeg(picture: &RgbImage, quality: u8) -> Option<Vec<u8>> {
         .write_with_encoder(JpegEncoder::new_with_quality(&mut out, quality))
         .ok()?;
     Some(out)
+}
+
+/// Kinds of file that run code, install something or point somewhere else when opened.
+/// Pressing one of these shows it in Finder rather than opening it.
+const RUNNABLE: &[&str] = &[
+    "app",
+    "command",
+    "terminal",
+    "tool",
+    "sh",
+    "bash",
+    "zsh",
+    "csh",
+    "fileloc",
+    "webloc",
+    "inetloc",
+    "url",
+    "scpt",
+    "scptd",
+    "applescript",
+    "workflow",
+    "action",
+    "shortcut",
+    "pkg",
+    "mpkg",
+    "dmg",
+    "jar",
+    "jnlp",
+    "prefpane",
+    "mobileconfig",
+    "osax",
+    "kext",
+    "plugin",
+    "xpc",
+];
+
+/// Whether opening the file at `path` might run something rather than show it.
+pub fn runs_code(path: &Path) -> bool {
+    RUNNABLE.contains(&extension_of(path).as_str())
+}
+
+/// Marks a fetched file as downloaded from the internet (`com.apple.quarantine`), so
+/// Gatekeeper warns before anything in it runs, as it does for a browser download.
+pub fn quarantine(path: &Path) {
+    #[cfg(target_os = "macos")]
+    {
+        use std::process::{Command, Stdio};
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let _ = Command::new("/usr/bin/xattr")
+            .args(["-w", "com.apple.quarantine"])
+            .arg(quarantine_value(now))
+            .arg(path)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = path;
+}
+
+/// The quarantine flag's value: flags, time (hex Unix seconds), the app that fetched it.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn quarantine_value(now: u64) -> String {
+    format!("0081;{now:x};WhatsApp Rune;")
 }
 
 fn extension_of(path: &Path) -> String {
@@ -278,5 +361,63 @@ mod tests {
         );
         assert_eq!(extension(Kind::Sticker, "", None), "webp");
         assert_eq!(safe("4512@s.whatsapp.net"), "4512_s_whatsapp_net");
+    }
+
+    #[test]
+    fn a_photo_that_does_not_decode_goes_as_a_document() {
+        let dir = std::env::temp_dir().join(format!("whatsapp-rune-files-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a folder");
+        let broken = dir.join("Tegning.png");
+        std::fs::write(&broken, b"not really a png").expect("a file");
+        let out = outgoing(&broken, Kind::Photo).expect("still sent");
+        assert_eq!(out.kind, Kind::Document);
+        assert_eq!(out.name.as_deref(), Some("Tegning.png"));
+        assert_eq!(out.bytes, b"not really a png");
+        assert!(out.thumb.is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn files_that_run_something_are_shown_not_opened() {
+        for name in [
+            "Run me.command",
+            "x.TERMINAL",
+            "a.app",
+            "b.webloc",
+            "c.fileloc",
+            "d.pkg",
+        ] {
+            assert!(runs_code(Path::new(name)), "{name}");
+        }
+        for name in ["Noter.pdf", "photo.jpg", "plain", "archive.zip"] {
+            assert!(!runs_code(Path::new(name)), "{name}");
+        }
+    }
+
+    #[test]
+    fn quarantine_value_names_the_app() {
+        assert_eq!(
+            quarantine_value(0x65a1_b2c3),
+            "0081;65a1b2c3;WhatsApp Rune;"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn fetched_files_get_the_quarantine_flag() {
+        let dir = std::env::temp_dir().join(format!("whatsapp-rune-qtn-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a folder");
+        let file = dir.join("Run me.command");
+        std::fs::write(&file, b"echo hi").expect("a file");
+        quarantine(&file);
+        let read = std::process::Command::new("/usr/bin/xattr")
+            .args(["-p", "com.apple.quarantine"])
+            .arg(&file)
+            .output()
+            .expect("xattr runs");
+        let value = String::from_utf8_lossy(&read.stdout);
+        assert!(value.starts_with("0081;"), "{value}");
+        assert!(value.trim_end().ends_with(";WhatsApp Rune;"), "{value}");
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

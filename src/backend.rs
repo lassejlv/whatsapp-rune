@@ -909,6 +909,8 @@ async fn attach(
     let out = tokio::task::spawn_blocking(move || files::outgoing(&path, kind))
         .await
         .ok()??;
+    // A photo that doesn't decode goes as a document, under its own name.
+    let (kind, name) = (out.kind, media.name.clone().or_else(|| out.name.clone()));
     if out.bytes.len() > LARGEST {
         return None;
     }
@@ -940,7 +942,7 @@ async fn attach(
         w: out.w,
         h: out.h,
         secs: media.secs,
-        name: media.name.clone(),
+        name: name.clone(),
         thumb: out.thumb.as_deref().map(to_base64),
         file: kept,
     };
@@ -989,7 +991,7 @@ async fn attach(
         }
         _ => {
             let mut options = DocumentOptions::default().with_mimetype(out.mime);
-            if let Some(name) = &media.name {
+            if let Some(name) = &name {
                 options = options
                     .with_file_name(name.clone())
                     .with_title(name.clone());
@@ -1053,6 +1055,7 @@ async fn fetch(
             &files::extension(kind, &media.mime, media.name.as_deref()),
         );
         write_file(&shared.folders.media.join(&name), &bytes).ok()?;
+        files::quarantine(&shared.folders.media.join(&name));
         Some(name)
     })
     .await
