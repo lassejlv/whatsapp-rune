@@ -839,8 +839,6 @@ fn remove_pasted(media_dir: &Path, path: &Path) {
     }
 }
 
-/// Sends one message: its file first, if it has one. Gives the id WhatsApp knows it by, and
-/// where the file went.
 /// What the library says, through the error's chain of causes, when a person's security
 /// code (their phone's identity key) no longer matches the one this device stored: they
 /// reinstalled WhatsApp or moved to a new phone. The library's error type for it is not
@@ -890,6 +888,8 @@ async fn recover(client: &Client, to: &Jid, code_changed: bool, changed: &mut bo
     }
 }
 
+/// Sends one message: its file first, if it has one. Gives the id WhatsApp knows it by, and
+/// where the file went.
 async fn deliver(
     client: &Arc<Client>,
     shared: &Shared,
