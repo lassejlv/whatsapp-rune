@@ -740,7 +740,7 @@ async fn deliver(
             (contacts_message(&message.text, cards, context), None)
         }
         (_, Some(media), _) => {
-            let (wire, media) = attach(client, shared, message, media, context).await?;
+            let (wire, media) = attach(client, shared, chat, message, media, context).await?;
             (wire, Some(media))
         }
         _ => (text_message(&message.text, context), None),
@@ -832,6 +832,7 @@ fn quote_context(client: &Client, shared: &Shared, chat: &str, quote: &Quote) ->
 async fn attach(
     client: &Arc<Client>,
     shared: &Shared,
+    chat: &str,
     message: &Message,
     media: &Media,
     context: Option<wa::ContextInfo>,
@@ -856,7 +857,7 @@ async fn attach(
     }
     // A copy stays in the media folder, so the message still opens if the original moves.
     // If the copy can't be written, the message keeps pointing at the original.
-    let kept = format!("{}.{}", files::safe(&message.id), out.ext);
+    let kept = media_name(chat, &message.id, &out.ext);
     let kept = match tokio::fs::write(shared.folders.media.join(&kept), &out.bytes).await {
         Ok(()) => Some(kept),
         Err(_) => media.file.clone(),
@@ -948,6 +949,13 @@ async fn attach(
     Some((wire, stored))
 }
 
+/// What a message's file is called in the media folder. Message ids are only unique within
+/// a chat, so the chat is part of the name. Files saved under the older name (the id alone)
+/// still open: a message keeps the name its file was saved under.
+fn media_name(chat: &str, id: &str, ext: &str) -> String {
+    format!("{}-{}.{ext}", files::safe(chat), files::safe(id))
+}
+
 /// Fetches a message's file and saves it in the media folder.
 async fn fetch(
     client: Arc<Client>,
@@ -977,10 +985,10 @@ async fn fetch(
             .download(&from, DownloadLimits::default())
             .await
             .ok()?;
-        let name = format!(
-            "{}.{}",
-            files::safe(&id),
-            files::extension(kind, &media.mime, media.name.as_deref())
+        let name = media_name(
+            &chat,
+            &id,
+            &files::extension(kind, &media.mime, media.name.as_deref()),
         );
         tokio::fs::write(shared.folders.media.join(&name), bytes)
             .await
@@ -2262,6 +2270,14 @@ mod tests {
             }) => (kind, text, detail.map(|d| *d)),
             _ => panic!("not a new message"),
         }
+    }
+
+    #[test]
+    fn media_names_differ_between_chats() {
+        let a = media_name("4512@s.whatsapp.net", "3EB0ABC", "jpg");
+        let b = media_name("4513@s.whatsapp.net", "3EB0ABC", "jpg");
+        assert_ne!(a, b);
+        assert_eq!(a, "4512_s_whatsapp_net-3EB0ABC.jpg");
     }
 
     #[test]
