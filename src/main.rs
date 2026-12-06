@@ -532,6 +532,52 @@ mod tests {
     }
 
     #[test]
+    fn only_the_author_edits_or_deletes_a_message() {
+        use crate::sample::MADS;
+        let mut state = linked();
+        let stranger = "4500000000@s.whatsapp.net";
+        let text = |s: &State| s.chats[GROUP].message("g1").expect("g1").text.clone();
+        let before = text(&state);
+        let edit = |from_me, sender: Option<&str>| Update::Edited {
+            chat: GROUP.into(),
+            id: "g1".into(),
+            text: "Forfalsket".into(),
+            from_me,
+            sender: sender.map(str::to_owned),
+        };
+        state.apply(edit(Some(false), Some(stranger)));
+        state.apply(edit(Some(true), None));
+        assert_eq!(text(&state), before, "not the author");
+        state.apply(Update::Deleted {
+            chat: GROUP.into(),
+            id: "g1".into(),
+            from_me: Some(false),
+            sender: Some(stranger.into()),
+        });
+        assert_ne!(state.chats[GROUP].message("g1").unwrap().kind, Kind::Deleted);
+
+        state.apply(edit(Some(false), Some(MADS)));
+        assert_eq!(text(&state), "Forfalsket");
+        state.apply(Update::Deleted {
+            chat: GROUP.into(),
+            id: "g1".into(),
+            from_me: Some(false),
+            sender: Some(MADS.into()),
+        });
+        state.apply(edit(Some(false), Some(MADS)));
+        let m = state.chats[GROUP].message("g1").unwrap();
+        assert_eq!((m.kind, m.text.as_str()), (Kind::Deleted, ""), "stays deleted");
+
+        // A log line from before authors were carried still applies.
+        let old: Update = serde_json::from_str(
+            r#"{"Edited":{"chat":"120363041234567890@g.us","id":"g2","text":"Gammel"}}"#,
+        )
+        .expect("an old edit");
+        state.apply(old);
+        assert_eq!(state.chats[GROUP].message("g2").unwrap().text, "Gammel");
+    }
+
+    #[test]
     fn forwarding_sends_a_marked_copy_and_keeps_the_chat_open() {
         let mut state = linked();
         state.select(ASTRID);
