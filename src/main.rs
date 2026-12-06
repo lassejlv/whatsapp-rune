@@ -287,6 +287,32 @@ mod tests {
     }
 
     #[test]
+    fn a_sent_message_keeps_its_place_when_its_server_id_comes() {
+        let mut state = linked();
+        state.select(ASTRID);
+        state.draft = rune::TextEdit::new("Hej");
+        state.send_draft();
+        let local = state.chats[ASTRID].last().expect("a message").id.clone();
+        let sent_at = state.chats[ASTRID].last_ts();
+        // A reply lands before the send finishes, and the send finishes later still.
+        state.apply(Update::Message {
+            chat: ASTRID.into(),
+            message: incoming("reply-1", "Hej selv", sent_at + 1),
+        });
+        state.apply(Update::Sent {
+            chat: ASTRID.into(),
+            local,
+            id: "3EB0SORT".into(),
+            ts: sent_at + 5,
+        });
+        let chat = &state.chats[ASTRID];
+        assert!(chat.messages.windows(2).all(|p| p[0].ts <= p[1].ts), "still in order");
+        let sent = chat.message("3EB0SORT").expect("the sent message");
+        assert_eq!(sent.ts, sent_at);
+        assert_eq!(chat.last().map(|m| m.id.as_str()), Some("reply-1"));
+    }
+
+    #[test]
     fn a_sent_message_takes_its_server_id() {
         let mut state = linked();
         state.select(ASTRID);
