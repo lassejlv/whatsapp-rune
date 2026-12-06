@@ -67,7 +67,7 @@ solid_icons! {
 /// The icon in front of a message that isn't plain text.
 pub fn kind_icon(kind: Kind) -> Option<&'static Icon> {
     Some(match kind {
-        Kind::Text => return None,
+        Kind::Text | Kind::Info => return None,
         Kind::Photo | Kind::Sticker => &IMAGE,
         Kind::Video => &VIDEO,
         Kind::Voice | Kind::Audio => &MIC,

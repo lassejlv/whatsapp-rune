@@ -1501,6 +1501,20 @@ mod tests {
     }
 
     #[test]
+    fn a_changed_security_code_shows_as_a_line_in_the_chat() {
+        let mut state = linked();
+        state.select(ASTRID);
+        let last = state.chats[ASTRID].last().expect("a message").clone();
+        state.apply(Update::Message {
+            chat: ASTRID.into(),
+            message: Message::security_code_changed(&last),
+        });
+        let rt = runtime(state);
+        let tree = rt.accessibility_json().to_string();
+        assert!(tree.contains("Your security code with Astrid Holm changed"));
+    }
+
+    #[test]
     fn pasted_files_and_images_stage_and_send() {
         use rune::{ClipboardContent, ClipboardImage};
 

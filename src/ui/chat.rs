@@ -173,6 +173,8 @@ fn message_row(s: &State, chat: &str, i: usize, t: &Theme) -> El {
     let next = chat.messages.get(i + 1);
     let same = |a: &Message, b: &Message| {
         a.from_me == b.from_me
+            && !a.is_info()
+            && !b.is_info()
             && a.sender == b.sender
             && (a.ts - b.ts).abs() <= RUN_GAP
             && s.clock.same_day(a.ts, b.ts)
@@ -196,7 +198,33 @@ fn message_row(s: &State, chat: &str, i: usize, t: &Theme) -> El {
                 ),
         );
     }
+    if m.is_info() {
+        return r.child(info(s, chat, m, new_day, t));
+    }
     r.child(line(s, chat, m, starts, ends, new_day, t))
+}
+
+/// A line from the app itself, such as a changed security code: small, muted and centred,
+/// with no bubble, time or menu.
+fn info(s: &State, chat: &Chat, m: &Message, new_day: bool, t: &Theme) -> El {
+    let words = s.info_words(chat, m);
+    row()
+        .key("info")
+        .role("note")
+        .label(words.clone())
+        .w_full()
+        .center()
+        .pt(if new_day { 0.0 } else { 10.0 })
+        .child(
+            row()
+                .key("info-pill")
+                .px(10.0)
+                .py(4.0)
+                .radius(8.0)
+                .fill(t.card)
+                .max_w(540.0)
+                .child(text(words).font(t.font(12.0, 400.0)).color(t.text_3)),
+        )
 }
 
 /// The time and, on a message this account sent, its delivery mark. `light` on a picture.
@@ -769,7 +797,11 @@ fn reactions(m: &Message, t: &Theme) -> El {
 const FORWARD_TARGETS: usize = 12;
 
 fn menu(s: &mut State, id: &str, at: PointerPress, tx: &mut Tx) {
-    let Some(m) = s.current().and_then(|c| c.message(id)) else {
+    let Some(m) = s
+        .current()
+        .and_then(|c| c.message(id))
+        .filter(|m| !m.is_info())
+    else {
         return;
     };
     let known = !matches!(m.status, Status::Pending | Status::Failed);
