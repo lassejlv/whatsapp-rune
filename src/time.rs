@@ -1,15 +1,22 @@
 //! Wall-clock time as state. The view never reads a clock: it formats message times against
-//! the `now` and local offset kept here, which handlers and a minute timer refresh.
+//! the `now` kept here, which handlers and a minute timer refresh, in the local zone.
 
-use chrono::{DateTime, Datelike, FixedOffset, Local, Offset, Timelike, Utc};
+use chrono::{DateTime, Datelike, FixedOffset, Local, NaiveDateTime, Offset, Timelike, Utc};
 
 #[derive(Clone, Copy, Debug)]
 pub struct Clock {
     /// Unix seconds.
     pub now: i64,
-    /// The local zone's offset from UTC, in seconds.
+    /// The local zone's offset from UTC when the clock was read, in seconds. A system clock
+    /// converts each time with the offset in force at that time instead, so a message from
+    /// before a daylight-saving change keeps its own hour and day.
     pub offset: i32,
+    /// Whether times are converted in the system's zone rather than at `offset`.
+    zone: bool,
 }
+
+/// About 35,000 years either side of 1970, in seconds.
+const LIMIT: i64 = 1 << 40;
 
 const MONTHS: [&str; 12] = [
     "January",
@@ -42,25 +49,36 @@ impl Clock {
         Clock {
             now: now.timestamp(),
             offset: now.offset().fix().local_minus_utc(),
+            zone: true,
         }
     }
 
-    /// A fixed moment, for scenes and tests.
+    /// A fixed moment, for scenes and tests: every time is converted at `offset`.
     pub fn fixed(now: i64, offset: i32) -> Clock {
-        Clock { now, offset }
+        Clock {
+            now,
+            offset,
+            zone: false,
+        }
     }
 
-    fn local(&self, ts: i64) -> DateTime<FixedOffset> {
-        let zone = FixedOffset::east_opt(self.offset).unwrap_or_else(|| Utc.fix());
-        DateTime::from_timestamp(ts, 0)
-            .unwrap_or_default()
-            .with_timezone(&zone)
+    /// The local wall-clock time at `ts`, with the offset in force then.
+    fn local(&self, ts: i64) -> NaiveDateTime {
+        // Far enough from chrono's limits that adding any offset can't overflow.
+        let ts = ts.clamp(-LIMIT, LIMIT);
+        let utc = DateTime::from_timestamp(ts, 0).unwrap_or_default();
+        if self.zone {
+            utc.with_timezone(&Local).naive_local()
+        } else {
+            let zone = FixedOffset::east_opt(self.offset).unwrap_or_else(|| Utc.fix());
+            utc.with_timezone(&zone).naive_local()
+        }
     }
 
     /// Local days between `ts` and now: 0 today, 1 yesterday.
     fn days_ago(&self, ts: i64) -> i64 {
-        let day = |t: i64| (t + self.offset as i64).div_euclid(86_400);
-        day(self.now) - day(ts)
+        let day = |t: i64| i64::from(self.local(t).date().num_days_from_ce());
+        day(self.now).saturating_sub(day(ts))
     }
 
     /// "14:05".
@@ -100,5 +118,43 @@ impl Clock {
     /// Whether two times fall on the same local day.
     pub fn same_day(&self, a: i64, b: i64) -> bool {
         self.days_ago(a) == self.days_ago(b)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn times_at_the_edges_of_the_range_do_not_panic() {
+        for clock in [Clock::system(), Clock::fixed(0, 14 * 3600), Clock::fixed(0, -12 * 3600)] {
+            for ts in [i64::MIN, i64::MIN + 1, -1, 0, i64::MAX - 1, i64::MAX] {
+                let _ = (clock.time(ts), clock.brief(ts), clock.day(ts));
+                let _ = clock.same_day(ts, clock.now);
+            }
+        }
+    }
+
+    #[test]
+    fn a_fixed_clock_formats_at_its_offset() {
+        // 2026-12-06 23:30 UTC is 00:30 the next day an hour east.
+        let now = 1_796_599_800;
+        let clock = Clock::fixed(now, 3600);
+        assert_eq!(clock.time(now), "00:30");
+        assert_eq!(clock.day(now), "Today");
+        assert_eq!(clock.day(now - 3600), "Yesterday");
+        assert!(!clock.same_day(now, now - 3600));
+    }
+
+    #[test]
+    fn a_system_clock_uses_the_offset_in_force_at_each_time() {
+        let clock = Clock::system();
+        // Midwinter and midsummer: on either side of any daylight-saving change.
+        for ts in [1_768_478_400, 1_784_116_800] {
+            let local = DateTime::from_timestamp(ts, 0)
+                .expect("in range")
+                .with_timezone(&Local);
+            assert_eq!(clock.time(ts), local.format("%H:%M").to_string());
+        }
     }
 }
