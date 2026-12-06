@@ -2268,7 +2268,11 @@ impl Session {
             }
             if !messages.is_empty() {
                 chats.push((messages.last().map_or(0, |m| m.ts), chat.clone()));
-                updates.push(Update::History { chat, messages });
+                updates.push(Update::History {
+                    chat,
+                    messages,
+                    earlier: on_demand,
+                });
             } else if on_demand {
                 // The phone had nothing older for this chat.
                 self.handle.update(move |s, _| s.earlier_done(&chat, true));

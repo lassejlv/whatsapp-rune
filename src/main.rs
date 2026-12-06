@@ -378,6 +378,7 @@ mod tests {
         state.apply(Update::History {
             chat: ASTRID.into(),
             messages: vec![incoming("old-1", "Fra sidste år", last - 400 * 86_400)],
+            earlier: false,
         });
         let chat = &state.chats[ASTRID];
         assert_eq!(chat.unread, before);
@@ -916,6 +917,7 @@ mod tests {
         state.apply(Update::History {
             chat: ASTRID.into(),
             messages,
+            earlier: false,
         });
         state.select(ASTRID);
         let rt = runtime(state);
@@ -943,6 +945,7 @@ mod tests {
         let older = || Update::History {
             chat: ASTRID.into(),
             messages: vec![incoming("before-1", "Fra før", oldest.ts - 86_400)],
+            earlier: true,
         };
         rt.update(|s, _| s.apply(older()));
         assert!(rt.state.earlier.is_none());

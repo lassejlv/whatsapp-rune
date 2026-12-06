@@ -340,6 +340,10 @@ pub enum Update {
     History {
         chat: ChatId,
         messages: Vec<Message>,
+        /// The phone's answer to "earlier messages" (an on-demand history sync), not
+        /// history that came on its own.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        earlier: bool,
     },
     /// A message this device sent got its server id.
     Sent {
@@ -721,9 +725,6 @@ pub struct State {
     pub playing: Option<(String, rune::Player)>,
     /// The chat whose earlier messages the phone was asked for.
     pub earlier: Option<ChatId>,
-    /// The time of the first message when earlier ones were asked for: the answer holds only
-    /// messages from before it.
-    earlier_than: i64,
     /// A file is being dragged over the conversation.
     pub dropping: bool,
     /// Messages to notify about, until [`State::apply_all`] hands them to the system.
@@ -789,7 +790,6 @@ impl State {
             opening: None,
             playing: None,
             earlier: None,
-            earlier_than: 0,
             dropping: false,
             next_local: 0,
             receipts: VecDeque::new(),
@@ -980,7 +980,11 @@ impl State {
                     }
                 }
             }
-            Update::History { chat, messages } => {
+            Update::History {
+                chat,
+                messages,
+                earlier,
+            } => {
                 let chat = self.canon(chat);
                 let messages: Vec<Message> = messages
                     .into_iter()
@@ -990,11 +994,9 @@ impl State {
                     self.learn_sender(message);
                 }
                 // The answer to "earlier messages" that brings nothing new was the last one.
-                // Other history for the chat may come meanwhile; only a batch from before the
-                // first message that was shown is taken for the answer.
-                let asked = self.earlier.as_deref() == Some(chat.as_str())
-                    && !messages.is_empty()
-                    && messages.iter().all(|m| m.ts <= self.earlier_than);
+                // Other history for the chat may come meanwhile; only the phone's on-demand
+                // answer ends the request.
+                let asked = earlier && self.earlier.as_deref() == Some(chat.as_str());
                 if asked {
                     self.earlier = None;
                 }
@@ -2343,9 +2345,8 @@ impl State {
             from_me: first.from_me,
             ts: first.ts,
         };
-        let (asked, than) = (chat.id.clone(), first.ts);
+        let asked = chat.id.clone();
         self.earlier = Some(asked);
-        self.earlier_than = than;
         self.send(command);
     }
 
@@ -2390,6 +2391,7 @@ impl State {
             out.push(Update::History {
                 chat: chat.id.clone(),
                 messages: chat.messages.clone(),
+                earlier: false,
             });
             out.push(Update::Chat {
                 id: chat.id.clone(),
@@ -2571,20 +2573,29 @@ mod tests {
         state.load_earlier();
         let first = state.chats[ASTRID].messages[0].clone();
         let last = state.chats[ASTRID].last().expect("a message").clone();
-        // Sync traffic that brings nothing new is not the answer.
-        state.apply(Update::History {
-            chat: ASTRID.into(),
-            messages: vec![last],
-        });
-        assert_eq!(state.earlier.as_deref(), Some(ASTRID));
-        assert!(!state.chats[ASTRID].complete);
-        // The answer that brings nothing new was the last one.
+        // Sync traffic that brings nothing new is not the answer, not even when it holds only
+        // messages older than the first one shown.
+        for message in [last, first.clone()] {
+            state.apply(Update::History {
+                chat: ASTRID.into(),
+                messages: vec![message],
+                earlier: false,
+            });
+            assert_eq!(state.earlier.as_deref(), Some(ASTRID));
+            assert!(!state.chats[ASTRID].complete);
+        }
+        // The phone's answer that brings nothing new was the last one.
         state.apply(Update::History {
             chat: ASTRID.into(),
             messages: vec![first],
+            earlier: true,
         });
         assert!(state.earlier.is_none());
         assert!(state.chats[ASTRID].complete);
+        // History logged before the flag existed still loads, as history that came on its own.
+        let old: Update =
+            serde_json::from_str(r#"{"History":{"chat":"x","messages":[]}}"#).expect("loads");
+        assert!(matches!(old, Update::History { earlier: false, .. }));
     }
 
     #[test]

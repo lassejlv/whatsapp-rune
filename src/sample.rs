@@ -353,6 +353,7 @@ pub fn linked() -> State {
     let m = |chat: &str, message: Message| Update::History {
         chat: chat.into(),
         messages: vec![message],
+        earlier: false,
     };
     s.apply_all([
         me(),
