@@ -26,9 +26,15 @@ pub fn sidebar(s: &State, t: &Theme, layer: &mut Vec<El>) -> El {
         .header_padding(0.0, 10.0)
         .row_gap(2.0)
         .header(search(s, t));
+    let searching = !s.search.text.trim().is_empty();
+    if let Some(row) = archive_row(s, t).filter(|_| !searching) {
+        sb = sb.child(row);
+    }
     if chats.is_empty() && contacts.is_empty() && number.is_none() {
-        let note = if !s.search.text.trim().is_empty() {
+        let note = if searching {
             "Nothing matches"
+        } else if s.archive_open {
+            "No archived chats"
         } else if s.online {
             "No chats yet"
         } else {
@@ -66,6 +72,32 @@ pub fn sidebar(s: &State, t: &Theme, layer: &mut Vec<El>) -> El {
         sb = sb.child(number_row(s, t, number));
     }
     sb.footer(account(s, t, layer)).build(k)
+}
+
+/// Above the chats: the way into the archive when anything is in it; inside the archive,
+/// the way back.
+fn archive_row(s: &State, t: &Theme) -> Option<El> {
+    let k = &t.k;
+    if s.archive_open {
+        return Some(
+            SidebarRow::new("Archived")
+                .icon(&parts::ARROW_LEFT)
+                .detail("Back")
+                .height(34.0)
+                .on_select(|s: &mut State, _: &mut Tx| s.archive_open = false)
+                .build(k)
+                .key("archive-back"),
+        );
+    }
+    let count = s.archived_count();
+    (count > 0).then(|| {
+        SidebarRow::new(format!("Archived ({count})"))
+            .icon(&parts::ARCHIVE)
+            .height(34.0)
+            .on_select(|s: &mut State, _: &mut Tx| s.archive_open = true)
+            .build(k)
+            .key("archived")
+    })
 }
 
 /// A row for someone there is no chat with yet. Pressing it starts one.
@@ -271,6 +303,11 @@ fn chat_row(s: &State, chat: &Chat, t: &Theme) -> El {
     if chat.is_pinned() {
         said.push_str(", pinned");
     }
+    // Search finds archived chats among the rest; they say where they are.
+    let archived_here = chat.archived && !s.archive_open;
+    if archived_here {
+        said.push_str(", archived");
+    }
 
     let line1 = row()
         .key("line1")
@@ -330,6 +367,14 @@ fn chat_row(s: &State, chat: &Chat, t: &Theme) -> El {
                 ),
         );
     }
+    if archived_here {
+        line2 = line2.child(
+            icon(&parts::ARCHIVE, 14.0)
+                .key("archived-mark")
+                .color(t.text_3)
+                .a11y_hidden(),
+        );
+    }
     if chat.is_pinned() {
         line2 = line2.child(
             icon(&parts::PINNED, 14.0)
@@ -385,11 +430,17 @@ fn chat_menu(s: &mut State, id: &str, at: PointerPress, tx: &mut Tx) {
     };
     let now = s.clock.now;
     let mut items = PopupMenu::new();
-    items = if chat.is_pinned() {
-        items.item(PopupItem::new("unpin", "Unpin"))
-    } else {
+    // An archived chat isn't pinned; it comes out of the archive first.
+    if chat.is_pinned() {
+        items = items.item(PopupItem::new("unpin", "Unpin"));
+    } else if !chat.archived {
         // WhatsApp keeps to a few pinned chats; a fourth is refused.
-        items.item(PopupItem::new("pin", "Pin").enabled(s.can_pin()))
+        items = items.item(PopupItem::new("pin", "Pin").enabled(s.can_pin()));
+    }
+    items = if chat.archived {
+        items.item(PopupItem::new("unarchive", "Unarchive"))
+    } else {
+        items.item(PopupItem::new("archive", "Archive"))
     };
     items = if chat.is_muted(now) {
         items.item(PopupItem::new("unmute", "Unmute"))
@@ -416,6 +467,8 @@ fn chat_menu(s: &mut State, id: &str, at: PointerPress, tx: &mut Tx) {
             match picked {
                 Some("pin") => s.pin(&id, true),
                 Some("unpin") => s.pin(&id, false),
+                Some("archive") => s.archive(&id, true),
+                Some("unarchive") => s.archive(&id, false),
                 Some("mute:8h") => s.mute(&id, now + EIGHT_HOURS),
                 Some("mute:week") => s.mute(&id, now + ONE_WEEK),
                 Some("mute:always") => s.mute(&id, i64::MAX),

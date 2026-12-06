@@ -1199,6 +1199,148 @@ mod tests {
     }
 
     #[test]
+    fn an_archived_chat_leaves_the_list_and_waits_in_the_archive() {
+        use crate::sample::MADS;
+        let mut rt = runtime(linked());
+        assert!(
+            rt.find("archived").is_none(),
+            "nothing archived, no archive row"
+        );
+        let menu = chat_menu(&mut rt, MADS);
+        assert!(menu.find("unarchive").is_none());
+        rt.resolve_popup(Some("archive")).expect("the menu answers");
+        settle(&mut rt);
+        assert!(rt.state.chats[MADS].archived);
+        assert!(
+            rt.find(&format!("chat-{MADS}")).is_none(),
+            "out of the list"
+        );
+        assert_eq!(rt.state.archived_count(), 1);
+        assert!(rt.find("archived").is_some(), "the way into the archive");
+
+        tap(&mut rt, "archived");
+        assert!(rt.state.archive_open);
+        let shown: Vec<&str> = rt.state.visible().iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(shown, [MADS], "the archive shows only what is in it");
+        assert!(rt.find("archive-back").is_some());
+        let menu = chat_menu(&mut rt, MADS);
+        assert!(menu.find("pin").is_none(), "an archived chat isn't pinned");
+        rt.resolve_popup(Some("unarchive"))
+            .expect("the menu answers");
+        settle(&mut rt);
+        assert!(!rt.state.chats[MADS].archived);
+        assert!(rt.find("no-chats").is_some(), "the archive is empty now");
+        tap(&mut rt, "archive-back");
+        assert!(!rt.state.archive_open);
+        assert!(
+            rt.find(&format!("chat-{MADS}")).is_some(),
+            "back in the list"
+        );
+        assert!(rt.find("archived").is_none());
+    }
+
+    #[test]
+    fn archiving_a_pinned_chat_unpins_it_and_search_still_finds_it() {
+        use crate::sample::MADS;
+        let mut state = linked();
+        state.pin(MADS, true);
+        state.archive(MADS, true);
+        assert!(state.chats[MADS].archived);
+        assert!(
+            !state.chats[MADS].is_pinned(),
+            "WhatsApp unpins what it archives"
+        );
+        assert!(state.visible().iter().all(|c| c.id != MADS));
+
+        let mut rt = runtime(state);
+        tap(&mut rt, "search");
+        rt.paste("mads");
+        settle(&mut rt);
+        assert_eq!(rt.state.visible().len(), 1);
+        assert!(
+            rt.find(&format!("chat-{MADS}/lines/line2/archived-mark"))
+                .is_some(),
+            "found, and marked as archived"
+        );
+        assert!(
+            rt.find("archived").is_none(),
+            "no archive row while searching"
+        );
+    }
+
+    #[test]
+    fn a_new_message_brings_a_chat_out_of_the_archive_only_when_the_account_says_so() {
+        use crate::sample::{MADS, MOR};
+        let mut state = linked();
+        let now = state.clock.now;
+        state.archive(MADS, true);
+        state.archive(MOR, true);
+        state.apply(Update::Mute {
+            id: MOR.into(),
+            until: i64::MAX,
+        });
+        let arrive = |state: &mut State, chat: &str, id: &str| {
+            state.apply(Update::Message {
+                chat: chat.into(),
+                message: incoming(id, "Hej", now),
+            })
+        };
+
+        // WhatsApp's "keep chats archived".
+        arrive(&mut state, MADS, "x1");
+        assert!(state.chats[MADS].archived);
+
+        state.apply(Update::Unarchiving { on: true });
+        arrive(&mut state, MOR, "x2");
+        assert!(state.chats[MOR].archived, "a muted chat stays archived");
+        arrive(&mut state, MADS, "x3");
+        assert!(!state.chats[MADS].archived, "news brings it back");
+    }
+
+    #[test]
+    fn the_archive_survives_a_relaunch_follows_an_alias_and_goes_with_a_logout() {
+        use crate::sample::MOR;
+        let line = serde_json::to_string(&Update::Archive {
+            id: MOR.into(),
+            archived: true,
+        })
+        .expect("it serializes");
+        let back: Update = serde_json::from_str(&line).expect("it reads back");
+        assert!(matches!(back, Update::Archive { archived: true, .. }));
+
+        let mut state = linked();
+        state.archive(MOR, true);
+        state.apply(Update::Unarchiving { on: true });
+        let mut relaunched = State::new();
+        relaunched.restore(state.snapshot());
+        assert!(relaunched.chats[MOR].archived);
+        assert!(relaunched.unarchiving);
+        assert_eq!(relaunched.visible().len(), state.visible().len());
+
+        let hidden = "987654321@lid";
+        let mut state = linked();
+        state.apply_all([
+            Update::Message {
+                chat: hidden.into(),
+                message: incoming("h1", "Hej", 1),
+            },
+            Update::Archive {
+                id: hidden.into(),
+                archived: true,
+            },
+            Update::Alias {
+                from: hidden.into(),
+                to: MOR.into(),
+            },
+        ]);
+        assert!(state.chats[MOR].archived, "the archive follows the person");
+        state.archive_open = true;
+        state.reset();
+        assert!(!state.archive_open && !state.unarchiving);
+        assert_eq!(state.archived_count(), 0);
+    }
+
+    #[test]
     fn media_and_profile_pictures_survive_a_relaunch() {
         use crate::model::Media;
         let mut state = linked();
