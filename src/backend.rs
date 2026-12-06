@@ -877,7 +877,13 @@ async fn deliver(
         }
         _ => (text_message(&message.text, context), None),
     };
-    let sent = client.send_message(to, wire).await.ok()?;
+    let sent = match client.send_message(to.clone(), wire).await {
+        Ok(sent) => sent,
+        Err(e) => {
+            note(&format!("send to {to} failed: {e:?}"));
+            return None;
+        }
+    };
     Some((sent.message_id.to_string(), media))
 }
 
