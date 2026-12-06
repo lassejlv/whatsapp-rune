@@ -25,19 +25,30 @@ pub struct Outgoing {
     pub h: u32,
     /// A small JPEG, for a photo.
     pub thumb: Option<Vec<u8>>,
+    /// What it goes as: the kind asked for, except that a photo which can't be decoded goes
+    /// as a document, since a photo message needs a size and a preview.
+    pub kind: Kind,
+    /// The file's own name, for a photo that goes as a document after all.
+    pub name: Option<String>,
 }
 
 /// Reads the file at `path` as a message of `kind`. A photo is drawn again as a JPEG, which
 /// leaves its metadata behind, unless it is an upright PNG no larger than [`LONGEST`]; that one
-/// goes as it is, less its metadata chunks.
+/// goes as it is, less its metadata chunks. A photo that doesn't decode goes as a document.
 pub fn outgoing(path: &Path, kind: Kind) -> Option<Outgoing> {
     let bytes = std::fs::read(path).ok()?;
     let ext = extension_of(path);
-    if kind == Kind::Photo
-        && let Some(photo) = photo(&bytes)
-    {
-        return Some(photo);
-    }
+    let (kind, name) = if kind == Kind::Photo {
+        match photo(&bytes) {
+            Some(photo) => return Some(photo),
+            None => (
+                Kind::Document,
+                path.file_name().map(|n| n.to_string_lossy().into_owned()),
+            ),
+        }
+    } else {
+        (kind, None)
+    };
     Some(Outgoing {
         mime: mime(&ext, kind).to_owned(),
         ext: if ext.is_empty() { "bin".into() } else { ext },
@@ -45,6 +56,8 @@ pub fn outgoing(path: &Path, kind: Kind) -> Option<Outgoing> {
         w: 0,
         h: 0,
         thumb: None,
+        kind,
+        name,
     })
 }
 
@@ -75,6 +88,8 @@ fn photo(original: &[u8]) -> Option<Outgoing> {
             w,
             h,
             thumb,
+            kind: Kind::Photo,
+            name: None,
         });
     }
     let scaled = fit(&picture, LONGEST);
@@ -85,6 +100,8 @@ fn photo(original: &[u8]) -> Option<Outgoing> {
         mime: "image/jpeg".into(),
         ext: "jpg".into(),
         thumb,
+        kind: Kind::Photo,
+        name: None,
     })
 }
 
@@ -278,5 +295,19 @@ mod tests {
         );
         assert_eq!(extension(Kind::Sticker, "", None), "webp");
         assert_eq!(safe("4512@s.whatsapp.net"), "4512_s_whatsapp_net");
+    }
+
+    #[test]
+    fn a_photo_that_does_not_decode_goes_as_a_document() {
+        let dir = std::env::temp_dir().join(format!("whatsapp-rune-files-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a folder");
+        let broken = dir.join("Tegning.png");
+        std::fs::write(&broken, b"not really a png").expect("a file");
+        let out = outgoing(&broken, Kind::Photo).expect("still sent");
+        assert_eq!(out.kind, Kind::Document);
+        assert_eq!(out.name.as_deref(), Some("Tegning.png"));
+        assert_eq!(out.bytes, b"not really a png");
+        assert!(out.thumb.is_none());
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
