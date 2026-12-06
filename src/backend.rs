@@ -606,11 +606,22 @@ async fn carry_out(
                     SEND_TIMEOUT
                 };
                 let source = message.media.as_ref().and_then(|m| m.file.clone());
-                let sent = timeout(limit, deliver(&client, &shared, &chat, &message))
-                    .await
-                    .ok()
-                    .flatten();
+                let mut changed = false;
+                let sent = timeout(
+                    limit,
+                    deliver(&client, &shared, &chat, &message, &mut changed),
+                )
+                .await
+                .ok()
+                .flatten();
                 let mut updates = Vec::new();
+                if changed {
+                    // As WhatsApp says it: the new code is trusted, and the chat shows that.
+                    updates.push(Update::Message {
+                        chat: chat.clone(),
+                        message: Message::security_code_changed(&message),
+                    });
+                }
                 let cleanup = match sent {
                     Some((id, media)) => {
                         // Only once the message points at a kept copy, not the original.
@@ -830,11 +841,61 @@ fn remove_pasted(media_dir: &Path, path: &Path) {
 
 /// Sends one message: its file first, if it has one. Gives the id WhatsApp knows it by, and
 /// where the file went.
+/// What the library says, through the error's chain of causes, when a person's security
+/// code (their phone's identity key) no longer matches the one this device stored: they
+/// reinstalled WhatsApp or moved to a new phone. The library's error type for it is not
+/// public, so it is told apart by these words.
+const IDENTITY_CHANGED: &str = "primary identity changed during companion bootstrap";
+
+/// Whether a send failed only because the person's security code changed.
+fn identity_changed(error: &(dyn std::error::Error + 'static)) -> bool {
+    std::iter::successors(Some(error), |e| e.source())
+        .any(|e| e.to_string().contains(IDENTITY_CHANGED))
+}
+
+/// After a send to a person failed because their security code changed (`code_changed`,
+/// from [`identity_changed`]), forgets the code this device stored for them, the way
+/// WhatsApp itself accepts a new one. True when it was forgotten and the send is worth one
+/// more try; groups and other failures are left alone. `changed` is set once the code was
+/// forgotten, and only one try is made.
+async fn recover(client: &Client, to: &Jid, code_changed: bool, changed: &mut bool) -> bool {
+    if *changed || !code_changed || !(to.is_pn() || to.is_lid()) {
+        return false;
+    }
+    note(&format!(
+        "security code of {to} changed: forgetting the old one"
+    ));
+    // The library may hold the code under the phone number and under the hidden address
+    // (LID); both are cleared. `delete_sessions` removes each address's session and
+    // identity together through the library's own cache and writes that to disk.
+    let mut people = vec![to.to_non_ad()];
+    if let Ok(Some(entry)) = client.get_lid_pn_entry(to).await {
+        people.push(if to.is_lid() {
+            Jid::pn(&*entry.phone_number)
+        } else {
+            Jid::lid(&*entry.lid)
+        });
+    }
+    match client.signal().delete_sessions(&people).await {
+        Ok(()) => {
+            *changed = true;
+            true
+        }
+        Err(e) => {
+            note(&format!(
+                "forgetting the security code of {to} failed: {e:?}"
+            ));
+            false
+        }
+    }
+}
+
 async fn deliver(
     client: &Arc<Client>,
     shared: &Shared,
     chat: &str,
     message: &Message,
+    changed: &mut bool,
 ) -> Option<(String, Option<Media>)> {
     let to = address(chat)?;
     let mut context = message
@@ -849,11 +910,24 @@ async fn deliver(
     let (wire, media) = match (message.kind, &message.media, message.detail.as_deref()) {
         // A poll is always a new one: it needs its own secret for the votes.
         (Kind::Poll, _, Some(Detail::Poll { options, choose })) => {
-            let created = client
-                .polls()
-                .create(to, &message.text, options, *choose)
-                .await
-                .ok()?;
+            let polls = client.polls();
+            let poll = || polls.create(to.clone(), &message.text, options, *choose);
+            let created = match poll().await {
+                Ok(created) => created,
+                Err(e) if recover(client, &to, identity_changed(&e), changed).await => {
+                    match poll().await {
+                        Ok(created) => created,
+                        Err(e) => {
+                            note(&format!("poll to {to} failed again: {e:?}"));
+                            return None;
+                        }
+                    }
+                }
+                Err(e) => {
+                    note(&format!("poll to {to} failed: {e:?}"));
+                    return None;
+                }
+            };
             return Some((created.send_result().message_id.to_string(), None));
         }
         (Kind::Sticker, Some(media), _) => (sticker_message(media, context)?, None),
@@ -877,8 +951,19 @@ async fn deliver(
         }
         _ => (text_message(&message.text, context), None),
     };
+    // Kept for one more try, should the person's security code have changed.
+    let again = wire.clone();
     let sent = match client.send_message(to.clone(), wire).await {
         Ok(sent) => sent,
+        Err(e) if recover(client, &to, identity_changed(&e), changed).await => {
+            match client.send_message(to.clone(), again).await {
+                Ok(sent) => sent,
+                Err(e) => {
+                    note(&format!("send to {to} failed again: {e:?}"));
+                    return None;
+                }
+            }
+        }
         Err(e) => {
             note(&format!("send to {to} failed: {e:?}"));
             return None;
@@ -2464,6 +2549,46 @@ mod tests {
                 kind, text, detail, ..
             }) => (kind, text, detail.map(|d| *d)),
             _ => panic!("not a new message"),
+        }
+    }
+
+    /// An error with a cause, as the library wraps the one that says the code changed.
+    #[derive(Debug)]
+    struct Wrapped(&'static str, Option<Box<Wrapped>>);
+
+    impl std::fmt::Display for Wrapped {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str(self.0)
+        }
+    }
+
+    impl std::error::Error for Wrapped {
+        fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+            self.1.as_deref().map(|e| e as _)
+        }
+    }
+
+    #[test]
+    fn a_changed_security_code_is_told_apart_from_other_failures() {
+        let cause = Wrapped(IDENTITY_CHANGED, None);
+        let wrapped = Wrapped(
+            "internal error",
+            Some(Box::new(Wrapped(IDENTITY_CHANGED, None))),
+        );
+        let deeper = Wrapped(
+            "send failed",
+            Some(Box::new(Wrapped("internal error", Some(Box::new(cause))))),
+        );
+        assert!(identity_changed(&wrapped));
+        assert!(identity_changed(&deeper));
+        assert!(identity_changed(&Wrapped(IDENTITY_CHANGED, None)));
+        for other in [
+            "rate limited",
+            "primary identity changed during ADV recovery",
+            "not connected",
+        ] {
+            let e = Wrapped("internal error", Some(Box::new(Wrapped(other, None))));
+            assert!(!identity_changed(&e), "{other}");
         }
     }
 
