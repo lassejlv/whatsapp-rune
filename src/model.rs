@@ -651,6 +651,9 @@ pub struct State {
     pub playing: Option<(String, rune::Player)>,
     /// The chat whose earlier messages the phone was asked for.
     pub earlier: Option<ChatId>,
+    /// The time of the first message when earlier ones were asked for: the answer holds only
+    /// messages from before it.
+    earlier_than: i64,
     /// A file is being dragged over the conversation.
     pub dropping: bool,
     /// Messages to notify about, until [`State::apply_all`] hands them to the system.
@@ -714,6 +717,7 @@ impl State {
             opening: None,
             playing: None,
             earlier: None,
+            earlier_than: 0,
             dropping: false,
             next_local: 0,
             receipts: VecDeque::new(),
@@ -908,7 +912,11 @@ impl State {
                     self.learn_sender(message);
                 }
                 // The answer to "earlier messages" that brings nothing new was the last one.
-                let asked = self.earlier.as_deref() == Some(chat.as_str());
+                // Other history for the chat may come meanwhile; only a batch from before the
+                // first message that was shown is taken for the answer.
+                let asked = self.earlier.as_deref() == Some(chat.as_str())
+                    && !messages.is_empty()
+                    && messages.iter().all(|m| m.ts <= self.earlier_than);
                 if asked {
                     self.earlier = None;
                 }
@@ -2111,7 +2119,9 @@ impl State {
             from_me: first.from_me,
             ts: first.ts,
         };
-        self.earlier = Some(chat.id.clone());
+        let (asked, than) = (chat.id.clone(), first.ts);
+        self.earlier = Some(asked);
+        self.earlier_than = than;
         self.send(command);
     }
 
@@ -2304,5 +2314,28 @@ mod tests {
             status(&mut state, &format!("unknown-{n}"), Status::Delivered);
         }
         assert_eq!(state.receipts.len(), RECEIPTS_KEPT);
+    }
+
+    #[test]
+    fn other_history_while_earlier_messages_are_asked_for_leaves_the_request() {
+        let mut state = linked();
+        state.select(ASTRID);
+        state.load_earlier();
+        let first = state.chats[ASTRID].messages[0].clone();
+        let last = state.chats[ASTRID].last().expect("a message").clone();
+        // Sync traffic that brings nothing new is not the answer.
+        state.apply(Update::History {
+            chat: ASTRID.into(),
+            messages: vec![last],
+        });
+        assert_eq!(state.earlier.as_deref(), Some(ASTRID));
+        assert!(!state.chats[ASTRID].complete);
+        // The answer that brings nothing new was the last one.
+        state.apply(Update::History {
+            chat: ASTRID.into(),
+            messages: vec![first],
+        });
+        assert!(state.earlier.is_none());
+        assert!(state.chats[ASTRID].complete);
     }
 }
