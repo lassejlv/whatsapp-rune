@@ -2,7 +2,7 @@
 //! WhatsApp connection emits updates, the store logs them, and [`State::apply`] folds them in,
 //! so a restart replays the same events the live session saw.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 
 use rune::{Pixels, TextEdit, Tx};
@@ -36,6 +36,15 @@ impl Status {
             Status::Sent => 2,
             Status::Delivered => 3,
             Status::Read => 4,
+        }
+    }
+
+    /// Moves `current` to `status` unless that would go backwards: receipts arrive out of
+    /// order, and a read message never goes back to delivered. A failed one can be sent again.
+    fn raise(current: &mut Status, status: Status) {
+        if status.rank() > current.rank() || status == Status::Failed && *current == Status::Pending
+        {
+            *current = status;
         }
     }
 }
@@ -418,6 +427,9 @@ pub struct Note {
 /// now: it counts as unread without a notification.
 const RECENT: i64 = 120;
 
+/// How many receipts for messages not seen yet are kept, waiting for [`Update::Sent`].
+const RECEIPTS_KEPT: usize = 256;
+
 /// The prefix of temporary files written from pasted clipboard images.
 pub const PASTED_PREFIX: &str = "pasted-";
 
@@ -652,6 +664,9 @@ pub struct State {
     /// Wakes the window when a picture is decoded or a sound changes; set once it exists.
     wake: std::sync::Arc<std::sync::OnceLock<rune::Waker>>,
     next_local: u64,
+    /// Receipts for ids no message has yet, by chat, oldest first: a receipt for a server id
+    /// can come before [`Update::Sent`] gives the local copy that id.
+    receipts: VecDeque<(ChatId, String, Status)>,
 }
 
 impl State {
@@ -701,6 +716,7 @@ impl State {
             earlier: None,
             dropping: false,
             next_local: 0,
+            receipts: VecDeque::new(),
         }
     }
 
@@ -969,6 +985,7 @@ impl State {
                         false
                     }
                 };
+                self.early_receipts(&chat, &id);
                 self.pictures.rename(&local, &id);
                 if merged {
                     self.refresh_picture(&chat, &id);
@@ -977,16 +994,18 @@ impl State {
             Update::Status { chat, ids, status } => {
                 let chat = self.canon(chat);
                 let c = self.chat(&chat);
+                let mut early = Vec::new();
                 for id in ids {
-                    if let Some(m) = c.find(&id).filter(|m| m.from_me) {
-                        // Receipts arrive out of order; a read message never goes back to
-                        // delivered. A failed one can be sent again.
-                        if status.rank() > m.status.rank()
-                            || status == Status::Failed && m.status == Status::Pending
-                        {
-                            m.status = status;
+                    if c.ids.contains(&id) {
+                        if let Some(m) = c.find(&id).filter(|m| m.from_me) {
+                            Status::raise(&mut m.status, status);
                         }
+                    } else {
+                        early.push(id);
                     }
+                }
+                for id in early {
+                    self.keep_receipt(&chat, id, status);
                 }
             }
             Update::Read { chat } => {
@@ -1064,6 +1083,47 @@ impl State {
                 self.pictures
                     .avatar(&id, file.as_ref().map(|f| self.avatar_dir.join(f)));
                 self.avatars.insert(id, Avatar { file, pic, at });
+            }
+        }
+    }
+
+    /// Keeps a receipt for a message that isn't here yet, the furthest one per message.
+    fn keep_receipt(&mut self, chat: &str, id: String, status: Status) {
+        if let Some((_, _, kept)) = self
+            .receipts
+            .iter_mut()
+            .find(|(c, i, _)| c == chat && *i == id)
+        {
+            Status::raise(kept, status);
+            return;
+        }
+        if self.receipts.len() >= RECEIPTS_KEPT {
+            self.receipts.pop_front();
+        }
+        self.receipts.push_back((chat.to_owned(), id, status));
+    }
+
+    /// A message got its server id: the receipts that came for that id first apply now.
+    fn early_receipts(&mut self, chat: &str, id: &str) {
+        let mut statuses = Vec::new();
+        self.receipts.retain(|(c, i, status)| {
+            let mine = c == chat && i == id;
+            if mine {
+                statuses.push(*status);
+            }
+            !mine
+        });
+        if statuses.is_empty() {
+            return;
+        }
+        if let Some(m) = self
+            .chats
+            .get_mut(chat)
+            .and_then(|c| c.find(id))
+            .filter(|m| m.from_me)
+        {
+            for status in statuses {
+                Status::raise(&mut m.status, status);
             }
         }
     }
@@ -2172,6 +2232,7 @@ impl State {
         self.opening = None;
         self.playing = None;
         self.earlier = None;
+        self.receipts.clear();
         self.me = None;
         self.selected = None;
         self.draft = TextEdit::new("");
@@ -2190,5 +2251,58 @@ impl State {
 impl Drop for State {
     fn drop(&mut self) {
         self.clear_staged();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sample::{ASTRID, linked};
+
+    /// Sends "Hej" in Astrid's chat and returns its local id.
+    fn send_hej(state: &mut State) -> String {
+        state.select(ASTRID);
+        state.draft = TextEdit::new("Hej");
+        state.send_draft();
+        state.chats[ASTRID].last().expect("a message").id.clone()
+    }
+
+    fn sent(state: &mut State, local: &str, id: &str) {
+        let ts = state.clock.now;
+        state.apply(Update::Sent {
+            chat: ASTRID.into(),
+            local: local.into(),
+            id: id.into(),
+            ts,
+        });
+    }
+
+    fn status(state: &mut State, id: &str, status: Status) {
+        state.apply(Update::Status {
+            chat: ASTRID.into(),
+            ids: vec![id.into()],
+            status,
+        });
+    }
+
+    #[test]
+    fn a_receipt_before_the_server_id_is_kept_until_it_comes() {
+        let mut state = linked();
+        let local = send_hej(&mut state);
+        status(&mut state, "3EB0EARLY", Status::Read);
+        status(&mut state, "3EB0EARLY", Status::Delivered);
+        sent(&mut state, &local, "3EB0EARLY");
+        let m = state.chats[ASTRID].message("3EB0EARLY").expect("renamed");
+        assert_eq!(m.status, Status::Read, "the furthest receipt wins");
+        assert!(state.receipts.is_empty());
+    }
+
+    #[test]
+    fn kept_receipts_are_bounded() {
+        let mut state = linked();
+        for n in 0..RECEIPTS_KEPT + 10 {
+            status(&mut state, &format!("unknown-{n}"), Status::Delivered);
+        }
+        assert_eq!(state.receipts.len(), RECEIPTS_KEPT);
     }
 }
