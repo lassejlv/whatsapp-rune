@@ -240,6 +240,8 @@ pub enum Detail {
     /// An info line: the person's security code changed (they reinstalled WhatsApp or
     /// moved to a new phone), and this device now trusts their new one.
     SecurityCode,
+    /// An info line: something changed in a group (see [`crate::groups::Note`]).
+    Group(crate::groups::Note),
     /// An info line: the message's author set the chat's disappearing-messages timer to
     /// `secs` seconds (0 for off) from `was`.
     Timer {
@@ -494,6 +496,22 @@ pub enum Update {
         /// When this was last checked, Unix seconds.
         #[serde(default)]
         at: i64,
+    },
+    /// A group's members, roles and settings, as WhatsApp last said.
+    Group {
+        id: ChatId,
+        group: crate::groups::Group,
+    },
+    /// Something changed in a group: a quiet line in its chat, and its members follow.
+    GroupEvent {
+        chat: ChatId,
+        /// The line's id: the same notice told twice is one line.
+        id: String,
+        ts: i64,
+        /// Who did it, when WhatsApp says.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        by: Option<String>,
+        change: crate::groups::Change,
     },
     /// Someone's answer to a poll, which replaces the one they gave before: the options they
     /// picked, by place (none takes the answer back), and when, Unix milliseconds. `who` is
@@ -856,6 +874,10 @@ pub struct State {
     pub nickname: TextEdit,
     /// Nicknames and colours this person gave chats and people, by address.
     pub custom: HashMap<String, Custom>,
+    /// Groups' members and settings as WhatsApp last said, by group.
+    pub groups: HashMap<ChatId, crate::groups::Group>,
+    /// What the window is doing to groups: making one, adding people, renaming one.
+    pub group_desk: crate::groups::Desk,
     /// The call ringing, going, or just ended.
     pub call: Option<crate::calls::Call>,
     /// The microphones, speakers and cameras there are, once Settings has asked.
@@ -953,6 +975,8 @@ impl State {
             profile_of: None,
             nickname: TextEdit::new(""),
             custom: HashMap::new(),
+            groups: HashMap::new(),
+            group_desk: crate::groups::Desk::default(),
             call: None,
             devices: None,
             audio_listed: AudioListed::default(),
@@ -1426,6 +1450,22 @@ impl State {
                     .avatar(&id, file.as_ref().map(|f| self.avatar_dir.join(f)));
                 self.avatars.insert(id, Avatar { file, pic, at });
             }
+            Update::Group { id, group } => {
+                let id = self.canon(id);
+                self.fold_group(id, group);
+            }
+            Update::GroupEvent {
+                chat,
+                id,
+                ts,
+                by,
+                change,
+            } => {
+                let chat = self.canon(chat);
+                if let Some(line) = self.group_event(&chat, id, ts, by, change) {
+                    self.chat(&chat).insert(line);
+                }
+            }
             Update::Vote {
                 chat,
                 id,
@@ -1544,6 +1584,7 @@ impl State {
         if let Some(custom) = self.custom.remove(&from) {
             self.custom.entry(to.clone()).or_insert(custom);
         }
+        self.alias_members(&from, &to);
         if self.profile_of.as_deref() == Some(from.as_str()) {
             self.profile_of = Some(to.clone());
         }
@@ -1643,6 +1684,7 @@ impl State {
             Some(Detail::SecurityCode) => {
                 format!("Your security code with {} changed", self.chat_name(chat))
             }
+            Some(Detail::Group(note)) => self.note_words(note),
             Some(Detail::Timer { secs, was }) => crate::ephemeral::change_words(
                 &self.author(m.from_me, m.sender.as_deref(), chat),
                 *secs,
@@ -1786,6 +1828,7 @@ impl State {
         self.selected = Some(id.to_owned());
         self.mark_read(id);
         self.send(Command::Avatar { id: id.to_owned() });
+        self.group_opened(id);
         // An open profile panel follows to the chat now open.
         self.profile_of = None;
         self.load_nickname();
@@ -2752,6 +2795,7 @@ impl State {
             nickname: c.nickname.clone(),
             hue: c.hue,
         }));
+        out.extend(self.group_snapshot());
         if self.unarchiving {
             out.push(Update::Unarchiving { on: true });
         }
@@ -2898,6 +2942,8 @@ impl State {
         self.aliases.clear();
         self.avatars.clear();
         self.custom.clear();
+        self.groups.clear();
+        self.group_desk = crate::groups::Desk::default();
         self.call = None;
         self.recording = None;
         self.favorites.clear();

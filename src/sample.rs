@@ -175,6 +175,40 @@ pub const SCENES: &[Scene] = &[
         open(s, GROUP);
         s.toggle_profile();
     }),
+    ("group-info", |s| {
+        open(s, GROUP);
+        with_members(s);
+        s.toggle_profile();
+    }),
+    ("group-rename", |s| {
+        open(s, GROUP);
+        with_members(s);
+        s.toggle_profile();
+        s.start_rename(GROUP);
+    }),
+    ("group-new", |s| {
+        open(s, ASTRID);
+        s.open_new_group();
+        for id in [ASTRID, MADS] {
+            s.toggle_pick(id);
+        }
+    }),
+    ("group-name", |s| {
+        open(s, ASTRID);
+        s.open_new_group();
+        for id in [ASTRID, MADS, FREJA] {
+            s.toggle_pick(id);
+        }
+        s.flow_next();
+        s.group_desk.name = rune::TextEdit::new("Lejligheden på Nørrebro");
+    }),
+    ("group-add", |s| {
+        open(s, GROUP);
+        with_members(s);
+        s.toggle_profile();
+        s.open_add_people(GROUP);
+        s.toggle_pick(JORGEN);
+    }),
     ("member-profile", |s| {
         open(s, GROUP);
         s.open_profile(MADS);
@@ -465,6 +499,56 @@ pub const SCENES: &[Scene] = &[
         s.call_sending(crate::calls::Sending::Camera(picture(320, 240, 220.0)));
     }),
 ];
+
+/// The running group's members, this account one of its admins, and two lines about what
+/// changed in it lately.
+fn with_members(s: &mut State) {
+    use crate::groups::{Change, Group, Member, Role};
+    let member = |id: &str, role| Member {
+        id: id.into(),
+        role,
+    };
+    s.apply_all([
+        Update::Group {
+            id: GROUP.into(),
+            group: Group {
+                members: vec![
+                    member(MADS, Role::Creator),
+                    member("4529384756@s.whatsapp.net", Role::Admin),
+                    member(FREJA, Role::Member),
+                    member(SOREN, Role::Member),
+                    member(ASTRID, Role::Member),
+                    member(BJORK, Role::Member),
+                ],
+                description: Some(
+                    "Vi løber søndag kl. 9.30 fra Dronning Louises Bro. 10 til 15 km i roligt tempo, kaffe bagefter."
+                        .into(),
+                ),
+                locked: false,
+                open: false,
+                size: 6,
+            },
+        },
+        Update::GroupEvent {
+            chat: GROUP.into(),
+            id: "group-sample-1".into(),
+            ts: NOW - 50 * MIN,
+            by: Some(MADS.into()),
+            change: Change::Added {
+                who: vec![BJORK.into()],
+            },
+        },
+        Update::GroupEvent {
+            chat: GROUP.into(),
+            id: "group-sample-2".into(),
+            ts: NOW - 30 * MIN,
+            by: Some(MADS.into()),
+            change: Change::Promoted {
+                who: vec![FREJA.into()],
+            },
+        },
+    ]);
+}
 
 /// Someone speaking, for a voice message: mono at 16 kHz, `secs` long. Syllables of a low voice
 /// swell and fade at uneven strengths, with a breath between phrases. The same every time.

@@ -204,20 +204,20 @@ fn number_row(s: &State, t: &Theme, number: String) -> El {
 fn search(s: &State, t: &Theme) -> El {
     let k = &t.k;
     if !s.searching {
-        // The row finds a chat; the plus at its end starts one. Both open the same field.
+        // The row finds a chat; the plus at its end starts one, or a group.
         let new = k
             .interactive(
                 row()
                     .key("new-chat")
                     .role("button")
-                    .label("New chat")
+                    .label("New chat or group")
                     .size(34.0, 34.0)
                     .radius(8.0)
                     .center()
                     .focusable(true)
                     .child(icon(&parts::PLUS, 16.0).color(t.text_2)),
             )
-            .on_press(|s: &mut State| s.open_search());
+            .on_press_tx(|_: &mut State, tx: &mut Tx| super::groups::new_menu(tx));
         return row()
             .key("search-row")
             .w_full()
@@ -297,9 +297,18 @@ fn chat_row(s: &State, chat: &Chat, t: &Theme) -> El {
             ),
             _ => (s.preview_of(m), None),
         },
-        (None, None) => (String::new(), None),
+        // Nothing said yet, as in a group just made: what happened in it.
+        (None, None) => (
+            chat.last()
+                .map(|m| s.info_words(chat, m))
+                .unwrap_or_default(),
+            None,
+        ),
     };
-    let time = last.map(|m| s.brief(m.ts)).unwrap_or_default();
+    let time = last
+        .or(chat.last())
+        .map(|m| s.brief(m.ts))
+        .unwrap_or_default();
 
     let mut said = format!("{name}, {preview}, {time}");
     if unread {

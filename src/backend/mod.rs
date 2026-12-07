@@ -7,6 +7,7 @@ mod avatars;
 mod calls;
 mod connection;
 mod ephemeral;
+mod groups;
 mod history;
 mod incoming;
 mod media;
@@ -175,6 +176,8 @@ pub enum Command {
     Presence {
         available: bool,
     },
+    /// Fetch, make or change a group (see [`crate::groups::Action`]).
+    Group(crate::groups::Action),
     /// Fetch a status update's file, or say one was viewed (see [`crate::status::Ask`]).
     Story(crate::status::Ask),
     Logout,

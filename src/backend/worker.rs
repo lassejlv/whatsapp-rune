@@ -315,6 +315,7 @@ pub(super) async fn carry_out(
             | Command::Recording { .. }
             | Command::Find { .. }
             | Command::Earlier { .. }
+            | Command::Group(_)
             | Command::AskTimer { .. }
             | Command::Avatar { .. }
             | Command::OpenVotes { .. } => {}

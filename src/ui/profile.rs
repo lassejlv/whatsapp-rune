@@ -78,17 +78,23 @@ pub fn panel(s: &State, t: &Theme, buttons: bool) -> El {
         .items_center()
         .gap(4.0)
         .pt(4.0)
-        .child(avatar(s, t, &id, &name, group, 72.0).mb(8.0))
-        .child(
+        .child(if group {
+            super::groups::picture(s, t, &id, &name).mb(8.0)
+        } else {
+            avatar(s, t, &id, &name, false, 72.0).mb(8.0)
+        })
+        .child(if group {
+            super::groups::title(s, t, &id, &name)
+        } else {
             text(name.clone())
                 .key("profile-name")
                 .font(t.font(17.0, 500.0))
                 .color(t.text)
                 .truncate()
-                .selectable(true),
-        );
+                .selectable(true)
+        });
     let line = if group {
-        "Group".to_owned()
+        s.group_line(&id)
     } else if model::is_hidden(&id) {
         String::new()
     } else {
@@ -126,6 +132,9 @@ pub fn panel(s: &State, t: &Theme, buttons: bool) -> El {
         .gap(24.0)
         .child(top)
         .child(identity_block);
+    if group && let Some(about) = super::groups::about(s, t, &id) {
+        body = body.child(about);
+    }
 
     // A person can be called from here, and one reached from a group written to.
     // A person or a group can be called from here, by voice or with video, and a person
@@ -226,7 +235,7 @@ pub fn panel(s: &State, t: &Theme, buttons: bool) -> El {
     body = body.child(note);
 
     if group {
-        body = body.child(people(s, t, &id));
+        body = body.child(super::groups::people(s, t, &id));
     }
 
     col()
@@ -327,54 +336,4 @@ fn swatches(s: &State, t: &Theme, id: &str) -> El {
         rows = rows.child(r);
     }
     rows
-}
-
-/// Who wrote in a group, each opening their own profile.
-fn people(s: &State, t: &Theme, chat: &str) -> El {
-    let people = s.people_in(chat);
-    let mut list = col()
-        .key("people")
-        .role("list")
-        .label("People")
-        .w_full()
-        .gap(2.0);
-    if people.is_empty() {
-        list = list.child(
-            text("No one has written here yet")
-                .font(t.font(13.0, 400.0))
-                .color(t.text_3),
-        );
-    }
-    for person in people.into_iter().take(64) {
-        let name = s.person(&person);
-        let to = person.clone();
-        list = list.child(
-            t.k.interactive(
-                row()
-                    .key(format!("person-{person}"))
-                    .role("listitem")
-                    .label(format!("{name}, profile"))
-                    .w_full()
-                    .h(40.0)
-                    .px(8.0)
-                    .ml(-8.0)
-                    .gap(10.0)
-                    .radius(8.0)
-                    .center_y()
-                    .focusable(true)
-                    .child(avatar(s, t, &person, &name, false, 28.0))
-                    .child(
-                        text(name)
-                            .font(t.font(13.0, 400.0))
-                            .color(t.text)
-                            .truncate()
-                            .grow(1.0)
-                            .min_w(0.0)
-                            .a11y_hidden(),
-                    ),
-            )
-            .on_press(move |s: &mut State| s.open_profile(&to)),
-        );
-    }
-    field(t, "People", list)
 }

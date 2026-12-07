@@ -3,6 +3,7 @@
 mod call;
 mod chat;
 mod ephemeral;
+mod groups;
 mod link;
 mod mentions;
 mod parts;
@@ -44,6 +45,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
 
 fn shell(s: &State, cx: &mut Cx<State>, t: &Rc<Theme>, layer: &mut Vec<El>) -> El {
     let k = &t.k;
+    groups::dialogs(s, t, layer);
     mentions::suggestions(s, t, layer);
     let (leading, trailing) = (cx.titlebar_inset(), cx.chrome_insets().trailing);
     ephemeral::viewer(s, t, leading, trailing, layer);

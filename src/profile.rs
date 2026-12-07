@@ -92,8 +92,12 @@ impl State {
         self.apply(update);
     }
 
-    /// The people who wrote in a group, latest first.
+    /// The people in a group: all of them once its members are known, else those who wrote
+    /// in it, latest first.
     pub fn people_in(&self, chat: &str) -> Vec<String> {
+        if let Some(people) = self.group_people(chat) {
+            return people;
+        }
         let Some(chat) = self.chats.get(chat) else {
             return Vec::new();
         };
