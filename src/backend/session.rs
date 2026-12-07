@@ -119,6 +119,7 @@ impl Session {
             Command::MuteCall { muted } => {
                 self.shared.spawn(calls::mute(self.shared.clone(), muted));
             }
+            Command::Story(ask) => self.story(ask),
             Command::FetchFavorite { kind, media } => {
                 let (store, shared) = (self.store.clone(), self.shared.clone());
                 self.shared
@@ -200,6 +201,9 @@ impl Session {
                         .await;
                 }
                 self.emit(updates);
+            }
+            Event::Receipt(receipt) if receipt.source.chat.is_status_broadcast() => {
+                self.status_receipt(receipt)
             }
             Event::Receipt(receipt) => {
                 let source = &receipt.source;
@@ -415,6 +419,7 @@ impl Session {
                 if let Some(sync) = history.get() {
                     note("history received");
                     self.history(sync).await;
+                    self.history_statuses(sync).await;
                 }
             }
             _ => {}

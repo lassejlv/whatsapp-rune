@@ -454,6 +454,8 @@ pub enum Update {
         #[serde(default)]
         at: i64,
     },
+    /// A status update was posted, deleted, viewed or fetched (see [`crate::status`]).
+    Story(crate::status::Change),
 }
 
 /// Where linking this device stands.
@@ -790,6 +792,8 @@ pub struct State {
     pub settings: Settings,
     /// The Settings page covers the window.
     pub settings_open: bool,
+    /// Status updates from the last day, and the page and viewer that show them.
+    pub stories: crate::status::Stories,
     /// The log and settings file on disk, once they are open. Changes made only here (a
     /// nickname, a setting) are written through it.
     pub store: Option<Store>,
@@ -868,6 +872,7 @@ impl State {
             fetching_favorites: HashSet::new(),
             settings: Settings::default(),
             settings_open: false,
+            stories: crate::status::Stories::default(),
             store: None,
             menu: None,
             clock: Clock::system(),
@@ -1318,6 +1323,7 @@ impl State {
                     .avatar(&id, file.as_ref().map(|f| self.avatar_dir.join(f)));
                 self.avatars.insert(id, Avatar { file, pic, at });
             }
+            Update::Story(change) => self.fold_story(change),
         }
     }
 
@@ -1462,6 +1468,7 @@ impl State {
                 chat.revision += 1;
             }
         }
+        self.alias_stories(&from, &to);
         // An address that pointed at `from` points at `to` now.
         for target in self.aliases.values_mut() {
             if *target == from {
@@ -2588,6 +2595,7 @@ impl State {
         if self.unarchiving {
             out.push(Update::Unarchiving { on: true });
         }
+        out.extend(self.story_snapshot());
         for chat in self.chats.values() {
             out.push(Update::History {
                 chat: chat.id.clone(),
@@ -2723,6 +2731,8 @@ impl State {
         self.profile_of = None;
         self.nickname = TextEdit::new("");
         self.settings_open = false;
+        self.close_status();
+        self.stories = crate::status::Stories::default();
         self.pictures.clear();
         self.fetching.clear();
         self.gone.clear();

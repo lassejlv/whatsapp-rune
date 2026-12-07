@@ -19,6 +19,9 @@ impl Session {
         out: &mut Vec<Update>,
     ) {
         let source = &info.source;
+        if source.chat.is_status_broadcast() {
+            return self.status(message, info, out).await;
+        }
         if info.is_status_stanza || !is_chat(&source.chat) {
             return;
         }

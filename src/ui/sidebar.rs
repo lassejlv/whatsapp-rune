@@ -234,6 +234,7 @@ fn search(s: &State, t: &Theme) -> El {
                     .grow(1.0)
                     .min_w(0.0),
             )
+            .child(super::status::sidebar_button(s, t))
             .child(new);
     }
     TextInput::new(&s.search)
