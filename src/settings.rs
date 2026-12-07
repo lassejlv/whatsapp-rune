@@ -97,6 +97,22 @@ impl Density {
     }
 }
 
+/// A microphone or speaker chosen for calls: the system's id for it, and its name to show while
+/// it isn't plugged in.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AudioDevice {
+    pub id: String,
+    pub name: String,
+}
+
+/// The microphones, speakers and cameras there are, as Settings lists them.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Devices {
+    pub microphones: Vec<AudioDevice>,
+    pub speakers: Vec<AudioDevice>,
+    pub cameras: Vec<String>,
+}
+
 /// Every setting. A field the file doesn't have yet takes its default, so a file from an
 /// older version still loads.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -123,6 +139,14 @@ pub struct Settings {
     pub density: Density,
     /// "14:05" rather than "2:05 PM".
     pub clock_24h: bool,
+    /// The microphone and speaker calls use; none for the system's own choice.
+    pub microphone: Option<AudioDevice>,
+    pub speaker: Option<AudioDevice>,
+    /// The camera video calls use, by name; none for the first there is.
+    pub camera: Option<String>,
+    /// The microphone is turned down while only the other side speaks, so a laptop's speaker
+    /// isn't heard back as an echo. Not needed with headphones.
+    pub reduce_echo: bool,
 }
 
 impl Default for Settings {
@@ -140,6 +164,10 @@ impl Default for Settings {
             text_size: TextSize::Default,
             density: Density::Comfortable,
             clock_24h: true,
+            microphone: None,
+            speaker: None,
+            camera: None,
+            reduce_echo: true,
         }
     }
 }

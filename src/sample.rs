@@ -147,6 +147,7 @@ pub const SCENES: &[Scene] = &[
     ("settings", |s| {
         open(s, ASTRID);
         s.settings_open = true;
+        sample_devices(s);
     }),
     ("settings-off", |s| {
         open(s, ASTRID);
@@ -230,6 +231,64 @@ pub const SCENES: &[Scene] = &[
             .expect("a sticker");
         s.send_pick(Kind::Sticker, &sun);
         ready(s);
+    }),
+    ("call-ringing", |s| {
+        open(s, GROUP);
+        s.call_ringing("sample-call", ASTRID, None, false);
+    }),
+    ("call-active", |s| {
+        open(s, ASTRID);
+        s.start_call(ASTRID, false);
+        s.call_placed("sample-call");
+        s.call_connected("sample-call");
+        if let Some(call) = s.call.as_mut() {
+            call.secs = 151;
+        }
+    }),
+    ("call-muted", |s| {
+        open(s, ASTRID);
+        s.start_call(ASTRID, false);
+        s.call_placed("sample-call");
+        s.call_connected("sample-call");
+        s.toggle_mute();
+        if let Some(call) = s.call.as_mut() {
+            call.secs = 8;
+        }
+    }),
+    ("call-ended", |s| {
+        open(s, ASTRID);
+        s.call_ringing("sample-call", ASTRID, None, true);
+        s.call_over("sample-call", crate::calls::Ended::Missed);
+    }),
+    ("video-ringing", |s| {
+        open(s, GROUP);
+        s.call_ringing("sample-call", ASTRID, None, true);
+    }),
+    ("video-call", |s| {
+        open(s, ASTRID);
+        s.start_call(ASTRID, true);
+        s.call_placed("sample-call");
+        s.call_connected("sample-call");
+        s.call_picture(None, picture(640, 480, 35.0));
+        s.call_preview(Some(picture(320, 240, 220.0)));
+    }),
+    ("group-ringing", |s| {
+        open(s, ASTRID);
+        s.call_ringing("sample-call", MADS, Some(GROUP), true);
+    }),
+    ("group-call", |s| {
+        open(s, GROUP);
+        s.start_call(GROUP, true);
+        s.call_placed("sample-call");
+        s.call_connected("sample-call");
+        s.call_people(vec![
+            (MADS.into(), "connected".into()),
+            (FREJA.into(), "connected".into()),
+            (SOREN.into(), "ringing".into()),
+        ]);
+        s.call_picture(Some(MADS.to_string()), picture(480, 360, 35.0));
+        s.call_picture(Some(FREJA.to_string()), picture(480, 360, 150.0));
+        s.call_preview(Some(picture(320, 240, 220.0)));
     }),
 ];
 
@@ -676,4 +735,51 @@ fn confetti(x: f32, y: f32) -> [u8; 3] {
         6 => [80, 160, 120],
         _ => [242, 232, 218],
     }
+}
+
+/// The microphones and speakers of a laptop with a headset plugged in, the headset chosen.
+pub fn sample_devices(s: &mut State) {
+    use crate::settings::AudioDevice;
+    let device = |id: &str, name: &str| AudioDevice {
+        id: id.into(),
+        name: name.into(),
+    };
+    let headset = device("coreaudio:headset-in", "Jabra Evolve2 65");
+    s.devices = Some(crate::settings::Devices {
+        microphones: vec![
+            device("coreaudio:built-in-mic", "MacBook Pro Microphone"),
+            headset.clone(),
+        ],
+        speakers: vec![
+            device("coreaudio:built-in-out", "MacBook Pro Speakers"),
+            device("coreaudio:headset-out", "Jabra Evolve2 65"),
+        ],
+        cameras: vec!["FaceTime HD Camera".into(), "Studio Display Camera".into()],
+    });
+    s.settings.microphone = Some(headset);
+}
+
+/// A stand-in for someone's camera: a soft wall in `hue` and a head and shoulders in front of
+/// it. Drawn, so scenes need no camera.
+fn picture(w: u32, h: u32, hue: f32) -> rune::Pixels {
+    let wall = rune::oklch(0.72, 0.05, hue);
+    let person = rune::oklch(0.32, 0.03, hue + 180.0);
+    let bytes = |c: rune::Color| {
+        let e = |v: f32| (rune::color::srgb_encode(v.clamp(0.0, 1.0)) * 255.0) as u8;
+        [e(c.r), e(c.g), e(c.b), 255]
+    };
+    let (wall, person) = (bytes(wall), bytes(person));
+    let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+    for y in 0..h {
+        for x in 0..w {
+            let (fx, fy) = (x as f32 / w as f32 - 0.5, y as f32 / h as f32);
+            let head = (fx * 1.6).powi(2) + ((fy - 0.42) * 2.0).powi(2) < 0.05;
+            let shoulders = fy > 0.72 && (fx * 2.2).powi(2) + ((fy - 1.05) * 1.6).powi(2) < 0.3;
+            let shade = 1.0 - fy * 0.25;
+            let [r, g, b, _] = if head || shoulders { person } else { wall };
+            let lit = |c: u8| (c as f32 * if head || shoulders { 1.0 } else { shade }) as u8;
+            rgba.extend_from_slice(&[lit(r), lit(g), lit(b), 255]);
+        }
+    }
+    rune::Pixels::from_rgba(w, h, rgba)
 }

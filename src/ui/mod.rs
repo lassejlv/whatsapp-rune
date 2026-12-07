@@ -1,5 +1,6 @@
 //! The view: a function of [`State`] and nothing else.
 
+mod call;
 mod chat;
 mod link;
 mod parts;

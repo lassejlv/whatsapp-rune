@@ -127,23 +127,19 @@ pub fn panel(s: &State, t: &Theme, buttons: bool) -> El {
         .child(top)
         .child(identity_block);
 
-    // A person reached from a group can be written to from here.
+    // A person can be called from here, and one reached from a group written to.
+    // A person or a group can be called from here, by voice or with video, and a person
+    // reached from a group written to.
+    let mut actions = row().key("profile-actions").w_full().gap(8.0);
     if s.profile_of.is_some() && !group {
         let to = id.clone();
-        body = body.child(
-            k.interactive(
-                row()
-                    .key("profile-message")
-                    .role("button")
-                    .label(format!("Message {name}"))
-                    .w_full()
-                    .h(34.0)
-                    .radius(10.0)
-                    .center()
-                    .focusable(true)
-                    .fill(t.card)
-                    .border(1.0, t.edge)
-                    .child(text("Message").font(t.font(13.0, 500.0)).color(t.text)),
+        actions = actions.child(
+            action(
+                t,
+                "profile-message",
+                None,
+                "Message",
+                &format!("Message {name}"),
             )
             .on_press_tx(move |s: &mut State, tx: &mut Tx| {
                 s.start_chat(&to);
@@ -151,6 +147,31 @@ pub fn panel(s: &State, t: &Theme, buttons: bool) -> El {
             }),
         );
     }
+    if s.can_call(&id) {
+        let (voice, video) = (id.clone(), id.clone());
+        actions = actions
+            .child(
+                action(
+                    t,
+                    "profile-call",
+                    Some(&parts::PHONE),
+                    "Call",
+                    &format!("Call {name}"),
+                )
+                .on_press(move |s: &mut State| s.start_call(&voice, false)),
+            )
+            .child(
+                action(
+                    t,
+                    "profile-video",
+                    Some(&parts::VIDEO),
+                    "Video",
+                    &format!("Video call {name}"),
+                )
+                .on_press(move |s: &mut State| s.start_call(&video, true)),
+            );
+    }
+    body = body.child(actions);
 
     body = body.child(field(
         t,
@@ -213,6 +234,40 @@ pub fn panel(s: &State, t: &Theme, buttons: bool) -> El {
         .scroll(rune::ScrollSpec::default())
         .scroll_edge_fade(12.0)
         .child(body)
+}
+
+/// A quiet button the panel's width shares: dark stone, an icon and its words in the middle.
+fn action(
+    t: &Theme,
+    key: &str,
+    glyph: Option<&'static rune::Icon>,
+    words: &str,
+    label: &str,
+) -> El {
+    let mut inside = row().gap(6.0).center_y().a11y_hidden();
+    if let Some(glyph) = glyph {
+        inside = inside.child(icon(glyph, 14.0).color(t.text_2));
+    }
+    inside = inside.child(
+        text(words.to_owned())
+            .font(t.font(13.0, 500.0))
+            .color(t.text),
+    );
+    t.k.interactive(
+        row()
+            .key(key.to_owned())
+            .role("button")
+            .label(label.to_owned())
+            .grow(1.0)
+            .w(0.0)
+            .h(34.0)
+            .radius(10.0)
+            .center()
+            .focusable(true)
+            .fill(t.card)
+            .border(1.0, t.edge)
+            .child(inside),
+    )
 }
 
 /// A small label over what it names.

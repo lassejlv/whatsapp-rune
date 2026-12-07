@@ -95,18 +95,23 @@ pub fn clear_of(buttons: f32) -> El {
 
 pub fn conversation(s: &State, t: &Rc<Theme>) -> El {
     let Some(chat) = s.current() else {
-        return col().key("no-chat").w_full().h_full().center().child(
+        let empty = col().key("no-chat").w_full().grow(1.0).center().child(
             text("Select a chat to read it")
                 .font(t.font(13.0, 400.0))
                 .color(t.text_3),
         );
+        let mut page = col().key("no-chat-page").w_full().h_full();
+        if let Some(bar) = super::call::bar(s, t) {
+            page = page.child(bar);
+        }
+        return page.child(empty);
     };
-    col()
-        .key("conversation")
-        .w_full()
-        .h_full()
-        .min_h(0.0)
-        .child(messages(s, chat, t))
+    let mut page = col().key("conversation").w_full().h_full().min_h(0.0);
+    // A call shows above whichever chat is open.
+    if let Some(bar) = super::call::bar(s, t) {
+        page = page.child(bar);
+    }
+    page.child(messages(s, chat, t))
         .child(composer(s, chat, t))
         .on_drop_files(|s: &mut State, files: &[PathBuf], _: &mut Tx| {
             s.dropping = false;
@@ -326,7 +331,7 @@ fn meta(s: &State, m: &Message, t: &Theme, light: bool) -> El {
         meta = meta.child(text("Edited").font(t.font(11.0, 400.0)).color(ink));
     }
     meta = meta.child(text(s.time(m.ts)).font(t.numeric(11.0, 400.0)).color(ink));
-    if m.from_me {
+    if m.from_me && m.kind != Kind::Call {
         meta = meta.child(if light {
             status_mark(t, m.status, 13.0).color(ink)
         } else {

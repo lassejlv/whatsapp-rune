@@ -2,7 +2,9 @@
 //! what the protocol library reports into [`Update`]s, and carries out the UI's [`Command`]s.
 //! Every update is logged before the UI folds it in, so a relaunch replays the same history.
 
+pub mod audio;
 mod avatars;
+mod calls;
 mod connection;
 mod history;
 mod incoming;
@@ -12,6 +14,7 @@ mod presence;
 mod protocol;
 mod send;
 mod session;
+pub mod video;
 mod worker;
 
 use std::collections::{HashMap, HashSet};
@@ -116,6 +119,32 @@ pub enum Command {
         media: Media,
         favorite: bool,
     },
+    /// Call a person or a group, with these devices, and the camera on when `video`.
+    Call {
+        chat: String,
+        audio: audio::Choice,
+        video: bool,
+    },
+    /// Answer the offer ringing here, with these devices and the camera on when `video`; or
+    /// decline it.
+    AnswerCall {
+        id: String,
+        audio: audio::Choice,
+        video: bool,
+    },
+    /// Turn this side's camera on in the call in progress, or off.
+    Camera {
+        on: bool,
+    },
+    DeclineCall {
+        id: String,
+    },
+    /// End the call in progress, or stop one being placed.
+    HangUp,
+    /// Mute this side of the call in progress, or unmute it.
+    MuteCall {
+        muted: bool,
+    },
     /// Show the account as online, or stop.
     Presence {
         available: bool,
@@ -218,6 +247,8 @@ struct Shared {
     sending: Mutex<Option<(String, String)>>,
     /// Work the session started beside the queue: stopped when the session ends.
     jobs: Mutex<JoinSet<()>>,
+    /// The offers ringing here and the call in progress.
+    calls: Mutex<calls::Calls>,
 }
 
 /// A chat whose profile picture should be checked; `changed` when WhatsApp said it is new.

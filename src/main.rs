@@ -11,6 +11,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod backend;
+mod calls;
 mod files;
 mod model;
 mod pictures;
@@ -62,6 +63,9 @@ fn init() -> State {
 fn toggle_settings(s: &mut State, _: &mut Tx) {
     s.settings_open = !s.settings_open;
     s.menu = None;
+    if s.settings_open {
+        s.list_audio_devices();
+    }
 }
 
 /// Pictures decode on Rune's worker and wake the window when they are ready.
@@ -69,8 +73,10 @@ fn setup(s: &mut State, waker: rune::Waker) {
     s.wake_with(waker);
 }
 
-fn poll(s: &mut State, _now: f64, tx: &mut Tx) -> bool {
-    s.tick_sound(tx)
+fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
+    let sound = s.tick_sound(tx);
+    let devices = s.take_audio_devices();
+    s.tick_call(now, tx) || sound || devices
 }
 
 fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
@@ -2121,6 +2127,156 @@ mod tests {
         settle(&mut rt);
         assert_eq!(rt.state.favorites.len(), 1);
         assert_eq!(rt.state.favorites[0].kind, Kind::Sticker);
+    }
+
+    #[test]
+    fn a_ringing_call_is_answered_or_declined_from_the_bar() {
+        use crate::calls::Phase;
+        let mut rt = keyed(linked());
+        rt.update(|s, _| s.call_ringing("c1", ASTRID, None, false));
+        settle(&mut rt);
+        assert!(rt.find("call-card").is_some(), "the bar shows over no chat");
+        let tree = rt.accessibility_json().to_string();
+        assert!(tree.contains("Call with Astrid Holm, Incoming voice call"));
+        tap(&mut rt, "call-answer");
+        assert_eq!(
+            rt.state.call.as_ref().map(|c| c.phase.clone()),
+            Some(Phase::Connecting)
+        );
+        assert!(rt.find("call-mute").is_some() && rt.find("call-answer").is_none());
+        tap(&mut rt, "call-mute");
+        assert!(rt.state.call.as_ref().is_some_and(|c| c.muted));
+
+        let mut rt = keyed(linked());
+        rt.update(|s, _| s.call_ringing("c2", ASTRID, None, false));
+        settle(&mut rt);
+        tap(&mut rt, "call-decline");
+        assert!(rt.state.call.as_ref().is_some_and(|c| c.ended()));
+    }
+
+    #[test]
+    fn a_person_is_called_from_their_profile_or_their_chat_menu() {
+        let mut state = linked();
+        state.select(ASTRID);
+        let mut rt = keyed(state);
+        tap(&mut rt, "chat-identity");
+        tap(&mut rt, "profile-call");
+        assert!(
+            rt.state
+                .call
+                .as_ref()
+                .is_some_and(|c| c.outgoing && c.chat == ASTRID)
+        );
+        assert!(rt.find("call-end").is_some());
+        tap(&mut rt, "call-end");
+
+        let mut rt = runtime(linked());
+        let menu = chat_menu(&mut rt, ASTRID);
+        assert!(menu.find("call").is_some_and(|i| i.is_enabled()));
+        rt.resolve_popup(Some("call")).expect("the menu answers");
+        settle(&mut rt);
+        assert!(rt.state.call.is_some());
+    }
+
+    #[test]
+    fn a_video_call_is_answered_with_video_and_the_camera_turns_off_and_on() {
+        let mut rt = keyed(linked());
+        rt.update(|s, _| s.call_ringing("v1", ASTRID, None, true));
+        settle(&mut rt);
+        assert!(rt.find("call-answer").is_some(), "with voice");
+        tap(&mut rt, "call-answer-video");
+        assert!(rt.state.call.as_ref().is_some_and(|c| c.camera));
+        rt.update(|s, _| {
+            s.call_connected("v1");
+            s.call_picture(None, rune::Pixels::new());
+        });
+        settle(&mut rt);
+        assert!(rt.find("call-stage").is_some(), "their picture shows");
+        tap(&mut rt, "call-camera");
+        assert!(rt.state.call.as_ref().is_some_and(|c| !c.camera));
+        let tree = rt.accessibility_json().to_string();
+        assert!(tree.contains("Turn camera on"));
+        // The other side asks for video; the camera button says yes.
+        rt.update(|s, _| s.call_video_asked(true));
+        settle(&mut rt);
+        assert!(
+            rt.accessibility_json()
+                .to_string()
+                .contains("asks to turn on video")
+        );
+        tap(&mut rt, "call-camera");
+        let call = rt.state.call.as_ref().unwrap();
+        assert!(call.camera && !call.video_asked);
+    }
+
+    #[test]
+    fn a_group_is_called_from_its_menu_or_its_profile() {
+        let mut rt = runtime(linked());
+        let menu = chat_menu(&mut rt, GROUP);
+        assert!(menu.find("video-call").is_some_and(|i| i.is_enabled()));
+        rt.resolve_popup(Some("video-call"))
+            .expect("the menu answers");
+        settle(&mut rt);
+        let call = rt.state.call.as_ref().expect("a call");
+        assert!(call.group() && call.video && call.outgoing);
+        assert!(
+            rt.accessibility_json()
+                .to_string()
+                .contains("Calling the group")
+        );
+
+        let mut state = linked();
+        state.select(GROUP);
+        let mut rt = keyed(state);
+        tap(&mut rt, "chat-identity");
+        tap(&mut rt, "profile-call");
+        assert!(
+            rt.state
+                .call
+                .as_ref()
+                .is_some_and(|c| c.group() && !c.video)
+        );
+    }
+
+    #[test]
+    fn the_microphone_for_calls_is_chosen_in_settings() {
+        let mut state = linked();
+        state.settings_open = true;
+        crate::sample::sample_devices(&mut state);
+        state.settings.microphone = None;
+        let mut rt = runtime(state);
+        rt.update(|_, tx| tx.scroll_into_view("microphone-choice"));
+        settle(&mut rt);
+        tap(&mut rt, "microphone-choice");
+        let menu = rt.popup_menu().expect("the list of microphones");
+        assert!(menu.find("default").is_some_and(|i| i.is_checked()));
+        assert!(menu.find("coreaudio:headset-in").is_some());
+        rt.resolve_popup(Some("coreaudio:headset-in"))
+            .expect("the menu answers");
+        settle(&mut rt);
+        assert_eq!(
+            rt.state
+                .settings
+                .microphone
+                .as_ref()
+                .map(|d| d.name.as_str()),
+            Some("Jabra Evolve2 65")
+        );
+        // Unplugged: still chosen, and said so.
+        rt.update(|s, _| {
+            if let Some(devices) = s.devices.as_mut() {
+                devices
+                    .microphones
+                    .retain(|d| d.id != "coreaudio:headset-in");
+            }
+        });
+        settle(&mut rt);
+        let tree = rt.accessibility_json().to_string();
+        assert!(tree.contains("Microphone: Jabra Evolve2 65 (not connected)"));
+        tap(&mut rt, "microphone-choice");
+        rt.resolve_popup(Some("default")).expect("the menu answers");
+        settle(&mut rt);
+        assert!(rt.state.settings.microphone.is_none());
     }
 
     #[test]

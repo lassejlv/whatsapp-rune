@@ -16,10 +16,13 @@ use whatsapp_rust::wacore::types::events::Event;
 use whatsapp_rust::wacore::types::presence::{ChatActivity, ReceiptType};
 use whatsapp_rust::wacore_binary::JidExt;
 
+use crate::calls::Ended;
 use crate::model::{Avatar, Link, State, Status, Update};
 use crate::qr;
 use crate::store::Store;
+use whatsapp_rust::wacore::types::call::{CallAction, ElsewhereOutcome};
 
+use super::calls;
 use super::history::earlier;
 use super::media::{fetch, fetch_favorite};
 use super::people::find;
@@ -91,6 +94,31 @@ impl Session {
                     .spawn(earlier(client, handle, shared, (chat, id, from_me, ts)));
             }
             Command::Avatar { id } => self.want(id, false),
+            Command::Call { chat, audio, video } => {
+                let shared = self.shared.clone();
+                self.shared
+                    .spawn(calls::place(client, handle, shared, chat, audio, video));
+            }
+            Command::AnswerCall { id, audio, video } => {
+                let shared = self.shared.clone();
+                self.shared
+                    .spawn(calls::answer(client, handle, shared, id, audio, video));
+            }
+            Command::Camera { on } => {
+                let shared = self.shared.clone();
+                self.shared.spawn(calls::set_camera(handle, shared, on));
+            }
+            Command::DeclineCall { id } => {
+                let shared = self.shared.clone();
+                self.shared
+                    .spawn(calls::decline(client, handle, shared, id));
+            }
+            Command::HangUp => {
+                self.shared.spawn(calls::hang_up(self.shared.clone()));
+            }
+            Command::MuteCall { muted } => {
+                self.shared.spawn(calls::mute(self.shared.clone(), muted));
+            }
             Command::FetchFavorite { kind, media } => {
                 let (store, shared) = (self.store.clone(), self.shared.clone());
                 self.shared
@@ -294,6 +322,63 @@ impl Session {
                     0
                 };
                 self.emit(vec![Update::Pin { id, at }]);
+            }
+            Event::IncomingCall(incoming) => match &incoming.action {
+                CallAction::Offer {
+                    call_creator,
+                    caller_pn,
+                    group_jid,
+                    ..
+                } if !incoming.offline => {
+                    let chat = self.chat(call_creator, caller_pn.as_ref()).await;
+                    let group = group_jid
+                        .as_ref()
+                        .or(incoming.group.as_ref().and_then(|g| g.group_jid.as_ref()))
+                        .map(|g| g.to_non_ad_string());
+                    let (client, handle, shared) = (
+                        self.client.clone(),
+                        self.handle.clone(),
+                        self.shared.clone(),
+                    );
+                    let incoming = (**incoming).clone();
+                    self.shared.spawn(calls::offered(
+                        client, handle, shared, chat, group, incoming,
+                    ));
+                }
+                CallAction::Terminate {
+                    call_id, reason, ..
+                } => {
+                    let ended = match reason.as_deref() {
+                        Some("accepted_elsewhere") => Ended::AnsweredElsewhere,
+                        Some("rejected_elsewhere") => Ended::DeclinedElsewhere,
+                        _ => Ended::Missed,
+                    };
+                    calls::stopped_ringing(&self.handle, &self.shared, call_id, ended);
+                }
+                // Only a person's own decline ends the call: a busy device's doesn't.
+                CallAction::Reject {
+                    call_id,
+                    reason: None,
+                    ..
+                } => {
+                    let (handle, shared) = (self.handle.clone(), self.shared.clone());
+                    self.shared
+                        .spawn(calls::declined(handle, shared, call_id.clone()));
+                }
+                _ => {}
+            },
+            Event::MissedCall(missed) => {
+                let chat = self.chat(&missed.from, None).await;
+                let id = missed.call_id.clone();
+                self.handle
+                    .update(move |s, _| s.call_missed(&chat, &id, false));
+            }
+            Event::CallEndedElsewhere(elsewhere) => {
+                let ended = match elsewhere.outcome {
+                    ElsewhereOutcome::Accepted => Ended::AnsweredElsewhere,
+                    _ => Ended::DeclinedElsewhere,
+                };
+                calls::stopped_ringing(&self.handle, &self.shared, &elsewhere.call_id, ended);
             }
             Event::FavoriteStickerUpdate(favorite) => {
                 if let Some(update) = favorite_sticker(favorite) {

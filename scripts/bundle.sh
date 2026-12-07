@@ -39,6 +39,8 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>LSApplicationCategoryType</key><string>public.app-category.social-networking</string>
   <key>NSHighResolutionCapable</key><true/>
   <key>NSPrincipalClass</key><string>NSApplication</string>
+  <key>NSMicrophoneUsageDescription</key><string>Your voice goes to the person you call.</string>
+  <key>NSCameraUsageDescription</key><string>Your camera's picture goes to the people in a video call.</string>
 </dict>
 </plist>
 PLIST

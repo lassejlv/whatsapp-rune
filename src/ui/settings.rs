@@ -9,7 +9,7 @@ use super::parts::{self, avatar};
 use super::theme::Theme;
 use crate::backend::Command;
 use crate::model::{self, State};
-use crate::settings::{Appearance, Density, Settings, TextSize};
+use crate::settings::{Appearance, AudioDevice, Density, Settings, TextSize};
 
 /// The reading column's width.
 const COLUMN: f32 = 560.0;
@@ -142,6 +142,25 @@ pub fn page(s: &State, t: &Theme, cx: &mut rune::Cx<State>) -> El {
                     p.auto_download,
                     true,
                     |p| p.auto_download = !p.auto_download,
+                ),
+            ],
+        ))
+        .child(section(
+            t,
+            "calls",
+            "Calls",
+            vec![
+                device(s, t, Kind::Microphone),
+                device(s, t, Kind::Speaker),
+                device(s, t, Kind::Camera),
+                toggle(
+                    t,
+                    "reduce-echo",
+                    "Reduce echo",
+                    Some("Turns your microphone down while the other person speaks. Not needed with headphones"),
+                    p.reduce_echo,
+                    true,
+                    |p| p.reduce_echo = !p.reduce_echo,
                 ),
             ],
         ))
@@ -358,6 +377,132 @@ fn toggle(
     line(key)
         .child(words(t, label, detail, enabled).a11y_hidden())
         .child(switch)
+}
+
+/// The microphone, speaker or camera calls use.
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    Microphone,
+    Speaker,
+    Camera,
+}
+
+/// A device calls use: a quiet button naming it, which opens the list of those there are. The
+/// system's own choice comes first.
+fn device(s: &State, t: &Theme, kind: Kind) -> El {
+    let (key, label, first) = match kind {
+        Kind::Microphone => ("microphone", "Microphone", "System default"),
+        Kind::Speaker => ("speaker", "Speaker", "System default"),
+        Kind::Camera => ("camera", "Camera", "First camera"),
+    };
+    // (id, name) of what is chosen, and of what there is.
+    let chosen: Option<(String, String)> = match kind {
+        Kind::Microphone => s
+            .settings
+            .microphone
+            .as_ref()
+            .map(|d| (d.id.clone(), d.name.clone())),
+        Kind::Speaker => s
+            .settings
+            .speaker
+            .as_ref()
+            .map(|d| (d.id.clone(), d.name.clone())),
+        Kind::Camera => s.settings.camera.as_ref().map(|n| (n.clone(), n.clone())),
+    };
+    let there: Option<Vec<(String, String)>> = s.devices.as_ref().map(|d| match kind {
+        Kind::Microphone => d
+            .microphones
+            .iter()
+            .map(|x| (x.id.clone(), x.name.clone()))
+            .collect(),
+        Kind::Speaker => d
+            .speakers
+            .iter()
+            .map(|x| (x.id.clone(), x.name.clone()))
+            .collect(),
+        Kind::Camera => d.cameras.iter().map(|n| (n.clone(), n.clone())).collect(),
+    });
+    let shown = match &chosen {
+        None => first.to_owned(),
+        // Listed, and not there: unplugged. Calls use the system's choice meanwhile. A camera
+        // list can be empty only because it hasn't been allowed yet, so it says nothing then.
+        Some((id, name))
+            if there
+                .as_ref()
+                .is_some_and(|list| !list.is_empty() && !list.iter().any(|(x, _)| x == id)) =>
+        {
+            format!("{name} (not connected)")
+        }
+        Some((_, name)) => name.clone(),
+    };
+    let mut options: Vec<(String, String)> = vec![("default".into(), first.into())];
+    match (&there, &chosen) {
+        (Some(list), _) if !list.is_empty() => options.extend(list.iter().cloned()),
+        (_, Some(chosen)) => options.push(chosen.clone()),
+        _ => {}
+    }
+    let current = chosen
+        .as_ref()
+        .map_or("default".to_owned(), |(id, _)| id.clone());
+    let anchor = format!("{key}-choice");
+    let button =
+        t.k.interactive(
+            row()
+                .key(anchor.clone())
+                .role("button")
+                .label(format!("{label}: {shown}"))
+                .h(30.0)
+                .max_w(260.0)
+                .min_w(0.0)
+                .shrink()
+                .pl(10.0)
+                .pr(8.0)
+                .gap(6.0)
+                .radius(8.0)
+                .center_y()
+                .focusable(true)
+                .fill(t.raised)
+                .border(1.0, t.edge)
+                .child(
+                    text(shown)
+                        .font(t.font(13.0, 400.0))
+                        .color(t.text)
+                        .truncate()
+                        .shrink()
+                        .min_w(0.0)
+                        .a11y_hidden(),
+                )
+                .child(
+                    rune::icon(&parts::CHEVRONS, 14.0)
+                        .color(t.text_3)
+                        .a11y_hidden(),
+                ),
+        )
+        .on_press_tx(move |_: &mut State, tx: &mut Tx| {
+            let items: Vec<(&str, &str)> = options
+                .iter()
+                .map(|(id, name)| (id.as_str(), name.as_str()))
+                .collect();
+            let menu = rune::PopupMenu::picker(items, current.as_str());
+            let named = options.clone();
+            tx.popup_menu(menu, anchor.as_str(), move |s: &mut State, picked, _| {
+                let Some(picked) = picked else { return };
+                let device = named
+                    .iter()
+                    .find(|(id, _)| id == picked && picked != "default")
+                    .cloned();
+                s.change_settings(|p| match kind {
+                    Kind::Microphone => {
+                        p.microphone = device.map(|(id, name)| AudioDevice { id, name })
+                    }
+                    Kind::Speaker => p.speaker = device.map(|(id, name)| AudioDevice { id, name }),
+                    Kind::Camera => p.camera = device.map(|(_, name)| name),
+                });
+            });
+        });
+    line(key)
+        .child(words(t, label, None, true).a11y_hidden())
+        .child(button)
 }
 
 /// A setting with a few named choices.

@@ -16,6 +16,8 @@ whatsapp-rust = { version = "0.8", default-features = false, features = [
     "tokio-transport",
     "tokio-native",
     "ureq-client",
+    # Voice calls: the relay transport, WhatsApp's MLOW codec and Opus (libopus).
+    "voip",
 ] }
 tokio = { version = "1", features = ["fs", "rt-multi-thread", "sync", "time", "macros"] }
 qrcode = { version = "0.14", default-features = false }
@@ -26,6 +28,9 @@ base64 = "0.22"
 # Thumbnails for photos this app sends, and profile pictures fetched over HTTPS.
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 ureq = "3"
+cpal = "0.18.2"
+nokhwa = { version = "0.10.11", features = ["input-native", "output-threaded"] }
+openh264 = "0.9.10"
 
 [features]
 # Live Rust editing through Rune's scripts/rune-hot.

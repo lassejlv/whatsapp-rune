@@ -267,6 +267,12 @@ pub(super) async fn carry_out(
             // These never wait behind a send: the session routes them elsewhere.
             Command::Fetch { .. }
             | Command::FetchFavorite { .. }
+            | Command::Call { .. }
+            | Command::AnswerCall { .. }
+            | Command::DeclineCall { .. }
+            | Command::HangUp
+            | Command::Camera { .. }
+            | Command::MuteCall { .. }
             | Command::Typing { .. }
             | Command::Find { .. }
             | Command::Earlier { .. }

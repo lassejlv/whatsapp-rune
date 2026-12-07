@@ -186,6 +186,7 @@ async fn connect(
         typing: typing_tx,
         sending: Mutex::new(None),
         jobs: Mutex::new(JoinSet::new()),
+        calls: Mutex::default(),
     });
     let (work_tx, work) = mpsc::unbounded_channel();
     for command in std::mem::take(&mut memory.carried) {

@@ -254,6 +254,8 @@ fn one_line(kind: Kind, text: &str, name: Option<&str>) -> String {
     match (kind, text.is_empty(), name) {
         (Kind::Text, ..) => flat(text),
         (Kind::Document, true, Some(name)) => format!("{}: {}", kind.label(), flat(name)),
+        // A call's line says what it was by itself: "Missed voice call".
+        (Kind::Call, false, _) => flat(text),
         (kind, true, _) => kind.label().to_owned(),
         (kind, false, _) => format!("{}: {}", kind.label(), flat(text)),
     }
@@ -477,6 +479,9 @@ pub struct Qr {
 pub enum Menu {
     Profile,
 }
+
+/// The microphones and speakers a listing found, waiting for the window to take them.
+pub type AudioListed = std::sync::Arc<std::sync::Mutex<Option<crate::settings::Devices>>>;
 
 /// What the picker above the composer shows.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -767,6 +772,12 @@ pub struct State {
     pub nickname: TextEdit,
     /// Nicknames and colours this person gave chats and people, by address.
     pub custom: HashMap<String, Custom>,
+    /// The call ringing, going, or just ended.
+    pub call: Option<crate::calls::Call>,
+    /// The microphones, speakers and cameras there are, once Settings has asked.
+    pub devices: Option<crate::settings::Devices>,
+    /// Where a listing of them lands from its thread.
+    pub audio_listed: AudioListed,
     /// Favourite stickers and GIFs, latest first.
     pub favorites: Vec<Favorite>,
     /// The sticker and GIF picker above the composer, when it is open.
@@ -848,6 +859,9 @@ impl State {
             profile_of: None,
             nickname: TextEdit::new(""),
             custom: HashMap::new(),
+            call: None,
+            devices: None,
+            audio_listed: AudioListed::default(),
             favorites: Vec::new(),
             picker: None,
             gifs: Vec::new(),
@@ -2672,6 +2686,11 @@ impl State {
         }
     }
 
+    /// The way to wake the window from another thread, once it exists.
+    pub(crate) fn waker(&self) -> Option<rune::Waker> {
+        self.wake.get().cloned()
+    }
+
     /// Gives the pictures and sounds the way to wake the window.
     pub fn wake_with(&mut self, waker: rune::Waker) {
         let _ = self.wake.set(waker);
@@ -2695,6 +2714,7 @@ impl State {
         self.aliases.clear();
         self.avatars.clear();
         self.custom.clear();
+        self.call = None;
         self.favorites.clear();
         self.fetching_favorites.clear();
         self.picker = None;

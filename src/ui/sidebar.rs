@@ -458,6 +458,11 @@ fn chat_menu(s: &mut State, id: &str, at: PointerPress, tx: &mut Tx) {
             .separator()
             .item(PopupItem::new("read", "Mark as read"));
     }
+    let callable = s.can_call(id);
+    items = items
+        .separator()
+        .item(PopupItem::new("call", "Voice call").enabled(callable))
+        .item(PopupItem::new("video-call", "Video call").enabled(callable));
     let id = id.to_owned();
     tx.popup_menu(
         items,
@@ -474,6 +479,8 @@ fn chat_menu(s: &mut State, id: &str, at: PointerPress, tx: &mut Tx) {
                 Some("mute:always") => s.mute(&id, i64::MAX),
                 Some("unmute") => s.mute(&id, 0),
                 Some("read") => s.mark_read(&id),
+                Some("call") => s.start_call(&id, false),
+                Some("video-call") => s.start_call(&id, true),
                 _ => {}
             }
         },
@@ -573,6 +580,7 @@ fn account(s: &State, t: &Theme, layer: &mut Vec<El>) -> El {
                 .on_select(|s: &mut State| {
                     s.menu = None;
                     s.settings_open = true;
+                    s.list_audio_devices();
                 }),
         )
         .item(
