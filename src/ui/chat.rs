@@ -37,6 +37,10 @@ pub fn header(s: &State, t: &Theme, buttons: f32) -> Toolbar {
     };
     let name = s.chat_name(chat);
     let line = match &chat.typing {
+        Some((who, _)) if chat.is_group() && chat.voice => {
+            format!("{} is recording audio…", s.person(who))
+        }
+        Some(_) if chat.voice => "Recording audio…".to_owned(),
         Some((who, _)) if chat.is_group() => format!("{} is typing", s.person(who)),
         Some(_) => "Typing".to_owned(),
         None if chat.is_group() => "Group".to_owned(),
@@ -154,17 +158,23 @@ fn messages(s: &State, chat: &Chat, t: &Rc<Theme>) -> El {
 }
 
 /// While someone is typing: a bubble where their message will land, with three dots that
-/// brighten in turn, and in a group the name of who it is.
+/// brighten in turn, and in a group the name of who it is. While they record a voice message,
+/// a microphone leads the dots.
 fn typing(s: &State, chat: &Chat, t: &Theme) -> El {
     let slot = col().key("typing-row").w_full().px(20.0);
     let Some((who, _)) = &chat.typing else {
         return slot;
     };
     let group = chat.is_group();
-    let words = if group {
-        format!("{} is typing", s.person(who))
+    let doing = if chat.voice {
+        "is recording audio"
     } else {
-        format!("{} is typing", s.chat_name(chat))
+        "is typing"
+    };
+    let words = if group {
+        format!("{} {doing}", s.person(who))
+    } else {
+        format!("{} {doing}", s.chat_name(chat))
     };
     // One loop for the three dots, each a third of the way behind the one before, so the wave
     // runs left to right and comes round without a jump. Reduce Motion holds them still.
@@ -183,14 +193,16 @@ fn typing(s: &State, chat: &Chat, t: &Theme) -> El {
                 fps: rune::Cycle::DISPLAY_RATE,
             })
     };
-    let dots = row()
-        .key("dots")
-        .h(20.0)
-        .gap(4.0)
-        .center_y()
-        .child(dot(0))
-        .child(dot(1))
-        .child(dot(2));
+    let mut dots = row().key("dots").h(20.0).gap(4.0).center_y();
+    if chat.voice {
+        dots = dots.child(
+            icon(&parts::MIC, 14.0)
+                .key("typing-mic")
+                .color(t.text_2)
+                .mr(2.0),
+        );
+    }
+    let dots = dots.child(dot(0)).child(dot(1)).child(dot(2));
     let mut bubble = col()
         .key("typing")
         .px(12.0)

@@ -80,6 +80,13 @@ impl Session {
             Command::Typing { chat } => {
                 let _ = self.shared.typing.send(Typed::Key(chat));
             }
+            Command::Recording { chat, on } => {
+                let _ = self.shared.typing.send(if on {
+                    Typed::Recording(chat)
+                } else {
+                    Typed::Stopped(chat)
+                });
+            }
             Command::Find { number } => {
                 self.shared.spawn(find(client, handle, number));
             }
@@ -208,7 +215,7 @@ impl Session {
                 self.emit(updates);
             }
             Event::Receipt(receipt) if receipt.source.chat.is_status_broadcast() => {
-                self.status_receipt(receipt)
+                self.status_receipt(receipt).await
             }
             Event::Receipt(receipt) => {
                 let source = &receipt.source;
@@ -262,11 +269,13 @@ impl Session {
                     presence.state,
                     ChatActivity::Typing | ChatActivity::RecordingAudio
                 );
+                // WhatsApp says "recording audio" apart from typing; the chat says which.
+                let voice = presence.state == ChatActivity::RecordingAudio;
                 self.stamp += 1;
                 let stamp = self.stamp;
                 let at = chat.clone();
                 self.handle
-                    .update(move |s, _| s.set_typing(&at, typing.then_some(who), stamp));
+                    .update(move |s, _| s.set_activity(&at, typing.then_some(who), voice, stamp));
                 if typing {
                     let handle = self.handle.clone();
                     self.shared.spawn(async move {
@@ -279,6 +288,7 @@ impl Session {
                 }
             }
             Event::ContactUpdate(contact) => {
+                self.contact_saved(contact).await;
                 let action = &contact.action;
                 let name = action
                     .full_name
@@ -295,6 +305,8 @@ impl Session {
                     }]);
                 }
             }
+            Event::ContactRemoved(removed) => self.contact_removed(removed).await,
+            Event::StatusPrivacyUpdate(update) => self.status_privacy(Some(&*update.action)).await,
             Event::GroupUpdate(group) => {
                 if let GroupNotificationAction::Subject { subject, .. } = &*group.action {
                     self.emit(vec![Update::Chat {
@@ -479,6 +491,10 @@ impl Session {
                 s.send(Command::Avatar { id });
             }
         });
+
+        // Who this account's status updates go to, as the phone last said.
+        let privacy = self.client.status().audience();
+        self.status_privacy(privacy.as_deref()).await;
 
         let (client, shared) = (self.client.clone(), self.shared.clone());
         self.shared.spawn(async move {

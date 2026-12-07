@@ -303,6 +303,7 @@ pub(super) async fn carry_out(
             | Command::Video { .. }
             | Command::MuteCall { .. }
             | Command::Typing { .. }
+            | Command::Recording { .. }
             | Command::Find { .. }
             | Command::Earlier { .. }
             | Command::Avatar { .. }

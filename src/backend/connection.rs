@@ -3,7 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -116,10 +116,12 @@ fn forget(session: &Path) {
     }
 }
 
-struct Forward(UnboundedSender<Arc<Event>>);
+/// Hands each event to the session, counting it.
+struct Forward(UnboundedSender<Arc<Event>>, Arc<AtomicU64>);
 
 impl EventHandler for Forward {
     fn handle_event(&self, event: Arc<Event>) {
+        self.1.fetch_add(1, Ordering::AcqRel);
         let _ = self.0.send(event);
     }
 }
@@ -144,6 +146,7 @@ async fn connect(
         }
     };
     let (events_tx, mut events) = mpsc::unbounded_channel();
+    let reported = Arc::new(AtomicU64::new(0));
     let os = match std::env::consts::OS {
         "macos" => "macOS",
         "windows" => "Windows",
@@ -151,7 +154,7 @@ async fn connect(
     };
     let built = Bot::builder()
         .with_backend(keys)
-        .with_event_handler(Forward(events_tx))
+        .with_event_handler(Forward(events_tx, reported.clone()))
         .with_device_props(
             DevicePropsOverride::new()
                 .with_os(os)
@@ -187,6 +190,8 @@ async fn connect(
         sending: Mutex::new(None),
         jobs: Mutex::new(JoinSet::new()),
         calls: Mutex::default(),
+        reported,
+        handled: AtomicU64::new(0),
     });
     let (work_tx, work) = mpsc::unbounded_channel();
     for command in std::mem::take(&mut memory.carried) {
@@ -237,6 +242,7 @@ async fn connect(
                 if session.event(&event, &mut memory.account).await {
                     break End::LoggedOut;
                 }
+                shared.handled.fetch_add(1, Ordering::AcqRel);
             }
             command = commands.recv() => match command {
                 Some(command) => session.route(command, &work_tx),

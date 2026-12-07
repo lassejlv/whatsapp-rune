@@ -279,6 +279,34 @@ pub const SCENES: &[Scene] = &[
         s.view_story(ASTRID);
         s.wait_stories();
     }),
+    ("my-status", |s| {
+        open(s, ASTRID);
+        *s = with_my_status(with_stories(std::mem::replace(s, State::new())));
+        s.open_status();
+    }),
+    ("my-status-view", |s| {
+        open(s, ASTRID);
+        *s = with_my_status(with_stories(std::mem::replace(s, State::new())));
+        s.open_status();
+        s.view_story(ME);
+        s.story_forward();
+        s.wait_stories();
+    }),
+    ("status-compose", |s| {
+        open(s, ASTRID);
+        *s = with_my_status(with_stories(std::mem::replace(s, State::new())));
+        s.open_status();
+        s.compose_text();
+        if let Some(compose) = s.stories.compose.as_mut() {
+            compose.background = 0;
+            compose.text =
+                rune::TextEdit::new("God søndag fra Amager. Kaffe på altanen før alle vågner");
+        }
+    }),
+    ("recording-audio", |s| {
+        open(s, ASTRID);
+        s.set_activity(ASTRID, Some(ASTRID.into()), true, 1);
+    }),
     ("call-ringing", |s| {
         open(s, GROUP);
         s.call_ringing("sample-call", ASTRID, None, false);
@@ -875,6 +903,59 @@ pub fn with_stories(mut s: State) -> State {
             ids: vec!["as0".into(), "fr1".into(), "mo1".into()],
         }),
     ]);
+    s
+}
+
+/// This account's own updates: a text from the morning and a photo a little while ago, seen by
+/// a few, and what posting needs: the status privacy (My contacts) and every saved contact.
+pub fn with_my_status(mut s: State) -> State {
+    use crate::status::{Change, Privacy, Story};
+    let viewers = |who: &[&str]| who.iter().map(|w| w.to_string()).collect::<Vec<_>>();
+    let written = Story {
+        id: "me1".into(),
+        ts: NOW - 2 * HOUR,
+        kind: Kind::Text,
+        text: "God søndag fra Amager".into(),
+        background: Some(0xFF1E6E4F),
+        ink: Some(0xFFFFFFFF),
+        viewers: viewers(&[ASTRID, MADS, MOR]),
+        ..Story::default()
+    };
+    let photo = Story {
+        id: "me2".into(),
+        ts: NOW - 18 * MIN,
+        kind: Kind::Photo,
+        text: "Første kaffe udenfor i år".into(),
+        media: Some(Media {
+            w: 1280,
+            h: 960,
+            mime: "image/jpeg".into(),
+            thumb: Some(to_base64(&field())),
+            ..Media::default()
+        }),
+        viewers: viewers(&[ASTRID, SOREN, FREJA, MADS]),
+        ..Story::default()
+    };
+    let mut updates: Vec<Update> = [written, photo]
+        .into_iter()
+        .map(|story| {
+            Update::Story(Change::Posted {
+                who: ME.into(),
+                story,
+            })
+        })
+        .collect();
+    updates.extend(
+        [ASTRID, MADS, MOR, SOREN, FREJA, JORGEN, BJORK, LONG].map(|id| {
+            Update::Story(Change::Contact {
+                id: id.into(),
+                saved: true,
+            })
+        }),
+    );
+    updates.push(Update::Story(Change::Contacts { complete: true }));
+    s.apply_all(updates);
+    s.set_privacy(Some(Privacy::Contacts));
     s
 }
 
