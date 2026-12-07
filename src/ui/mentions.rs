@@ -2,9 +2,10 @@
 //! in a group, a message's words with each mention as a name, and the quiet mark on a chat
 //! row that has an unread mention.
 
-use rune::{Align, El, Link, LinkPaint, Side, Span, Tx, text};
+use rune::{Align, El, Side, Tx, text};
 use rune_kit::{PopupItem, PopupList, PopupRowMetrics, TextArea};
 
+use super::format::Mark;
 use super::parts::avatar;
 use super::theme::Theme;
 use crate::mentions::OFFERED;
@@ -54,33 +55,28 @@ pub fn field(field: TextArea, t: &Theme) -> TextArea {
         .on_key_preview(|s: &mut State, ev: &rune::KeyEvent, _: &mut Tx| s.mention_key(ev))
 }
 
-/// A message's words: each mention as "@" and the name at weight 500, and pressing one opens
-/// that person's profile. A mention of this account reads the same and opens nothing.
-pub fn words(s: &State, m: &Message, t: &Theme) -> El {
+/// A message's words, each mention as "@" and the name, and how each mention is drawn: at
+/// weight 500, and pressing one opens that person's profile. A mention of this account reads
+/// the same and opens nothing. [`super::format::words`] draws them, and formatting around a
+/// mention never splits it.
+pub fn words(s: &State, m: &Message) -> (String, Vec<Mark>) {
     let (shown, found) = s.named(m);
-    let words = text(shown);
-    if found.is_empty() {
-        return words;
-    }
-    let spans: Vec<Span> = found
-        .iter()
-        .map(|(range, _)| Span::new(range.start, range.end).weight(500.0))
-        .collect();
-    let mut words = words.spans(spans);
     let me = s.me.as_ref().map(|(id, _)| id.as_str());
-    for (range, id) in found {
-        if Some(id.as_str()) == me {
-            continue;
-        }
-        let label = format!("{}, profile", s.person(&id));
-        words = words.link(
-            Link::new(range, id)
-                .role("button")
-                .label(label)
-                .hover(LinkPaint::new().underline(t.text_3)),
-        );
-    }
-    words.on_link(|s: &mut State, id: &str, _: &mut Tx| s.open_profile(id))
+    let marks = found
+        .into_iter()
+        .map(|(range, id)| {
+            let press = (Some(id.as_str()) != me).then(|| {
+                let label = format!("{}, profile", s.person(&id));
+                (id, label)
+            });
+            Mark {
+                range,
+                weight: Some(500.0),
+                press,
+            }
+        })
+        .collect();
+    (shown, marks)
 }
 
 /// The "@" before a chat's unread count while one of its unread messages mentions this

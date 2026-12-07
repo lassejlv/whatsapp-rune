@@ -248,6 +248,8 @@ pub enum Detail {
         secs: u32,
         was: u32,
     },
+    /// A text's link preview, as the sender's phone made it (see [`crate::links`]).
+    Link(crate::links::Preview),
 }
 
 /// One shared contact: the name shown and its vCard.
@@ -274,8 +276,9 @@ fn flat(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// One line for a message of this kind and text.
+/// One line for a message of this kind and text, its formatting markers taken out.
 fn one_line(kind: Kind, text: &str, name: Option<&str>) -> String {
+    let text = &crate::format::plain(text);
     match (kind, text.is_empty(), name) {
         (Kind::Text, ..) => flat(text),
         (Kind::Document, true, Some(name)) => format!("{}: {}", kind.label(), flat(name)),
@@ -295,7 +298,7 @@ impl Message {
         if self.is_gif() {
             return match self.text.is_empty() {
                 true => "GIF".to_owned(),
-                false => format!("GIF: {}", flat(&self.text)),
+                false => format!("GIF: {}", flat(&crate::format::plain(&self.text))),
             };
         }
         let name = self.media.as_ref().and_then(|m| m.name.as_deref());
@@ -890,6 +893,8 @@ pub struct State {
     pub recording: Option<crate::voice::Recording>,
     /// The sticker and GIF picker above the composer, when it is open.
     pub picker: Option<Picker>,
+    /// The preview of the draft's link, above the composer.
+    pub link_preview: crate::links::Composing,
     /// The list of people to mention above the composer, when "@" is typed in a group.
     pub mentioning: crate::mentions::Suggesting,
     /// The new-poll form, and votes waiting for their poll.
@@ -983,6 +988,7 @@ impl State {
             favorites: Vec::new(),
             recording: None,
             picker: None,
+            link_preview: Default::default(),
             mentioning: Default::default(),
             polls: Default::default(),
             gifs: Vec::new(),
@@ -2040,6 +2046,7 @@ impl State {
             .now
             .max(self.chats.get(&chat).map_or(0, Chat::last_ts));
         let mut quote = self.take_quote(&chat);
+        let preview = self.take_draft_preview(&text);
         let mut caption = Some(text);
         let mut outgoing = Vec::new();
         for file in staged {
@@ -2082,6 +2089,7 @@ impl State {
                 ts,
                 status: Status::Pending,
                 quote: quote.take(),
+                detail: preview,
                 ..Message::default()
             });
         }
@@ -2495,7 +2503,7 @@ impl State {
         }
     }
 
-    /// The draft changed: the other side sees "typing".
+    /// The draft changed: the other side sees "typing", and a link in it gets its preview.
     pub fn typed(&mut self) {
         if let Some(chat) = self.selected.clone()
             && !self.draft.text.is_empty()
@@ -2503,6 +2511,7 @@ impl State {
         {
             self.send(Command::Typing { chat });
         }
+        self.draft_links();
     }
 
     /// Where a message's file is on this computer, if it is.

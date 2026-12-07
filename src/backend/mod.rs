@@ -10,6 +10,7 @@ mod ephemeral;
 mod groups;
 mod history;
 mod incoming;
+pub(crate) mod links;
 mod media;
 mod people;
 mod polls;

@@ -468,6 +468,15 @@ pub const SCENES: &[Scene] = &[
         s.call_screen_shared(FREJA, true);
         s.call_sending(crate::calls::Sending::Camera(picture(320, 240, 220.0)));
     }),
+    ("formatting", formatting),
+    ("link-preview-compose", |s| {
+        formatting(s);
+        s.draft = rune::TextEdit::new(format!("Se lige den her: {LIGHTHOUSE}"));
+        s.draft.focused = true;
+        s.draft_links();
+        s.preview_fetched(LIGHTHOUSE.into(), Some(lighthouse()));
+        ready(s);
+    }),
     ("big-group", |s| {
         open(s, GROUP);
         s.start_call(GROUP, true);
@@ -548,6 +557,72 @@ fn with_members(s: &mut State) {
             },
         },
     ]);
+}
+
+/// The page Freja shares: a lighthouse on a dune.
+const LIGHTHOUSE: &str = "https://www.eksempel.dk/kultur/fyrtaarnet-ved-rubjerg-knude";
+
+/// The preview of [`LIGHTHOUSE`], as a phone would attach it.
+fn lighthouse() -> crate::links::Preview {
+    const SKY: [u8; 3] = [222, 228, 232];
+    const SAND: [u8; 3] = [214, 196, 160];
+    const WHITE: [u8; 3] = [246, 245, 241];
+    const LAMP: [u8; 3] = [52, 52, 52];
+    let picture = jpeg(192, 144, |x, y| {
+        let dune = 104.0 - 26.0 * (-((x - 96.0) / 60.0).powi(2)).exp();
+        let tower = (x - 96.0).abs() < 9.0 - (y - 40.0).max(0.0) * 0.03;
+        match () {
+            _ if tower && (28.0..40.0).contains(&y) => LAMP,
+            _ if tower && (40.0..dune + 4.0).contains(&y) => WHITE,
+            _ if y >= dune => SAND,
+            _ => SKY,
+        }
+    });
+    crate::links::Preview {
+        matched: LIGHTHOUSE.into(),
+        url: LIGHTHOUSE.into(),
+        title: "Fyrtårnet ved Rubjerg Knude blev flyttet 70 meter ind i landet".into(),
+        description: "Klitten æder sig ind på fyret, så det blev kørt væk fra kanten på skinner."
+            .into(),
+        thumb: Some(to_base64(&picture)),
+    }
+}
+
+/// A chat with Freja that shows every kind of formatting, and a link she shared with its
+/// preview.
+fn formatting(s: &mut State) {
+    *s = linked();
+    let said = |id: &str, mine: bool, text: &str, ago: i64| {
+        let m = msg(id, mine, text, NOW - ago);
+        Update::Message {
+            chat: FREJA.into(),
+            message: m,
+        }
+    };
+    let shared = Update::Message {
+        chat: FREJA.into(),
+        message: Message {
+            detail: Some(Box::new(crate::model::Detail::Link(lighthouse()))),
+            ..msg(
+                "f6",
+                false,
+                &format!("Har du set den her? {LIGHTHOUSE}"),
+                NOW - 9 * MIN,
+            )
+        },
+    };
+    s.apply_all([
+        said("f1", false, "Vi mødes *fredag kl. 18*, _ikke_ lørdag. ~Kl. 17~ er for tidligt for de fleste.", 50 * MIN),
+        said("f2", true, "Perfekt. Kan du tage `nøglen` med? Den ligger i skuffen", 48 * MIN),
+        said("f3", false, "Indkøb til i morgen:\n- Rugbrød\n- Æbler og pærer\n- *Kaffe*, den gode", 40 * MIN),
+        said("f4", true, "> Hvem tager sig af maden?\nDet gør jeg. Planen er:\n1. Handle ind fredag\n2. Lave suppen lørdag\n3. Dække bord søndag", 30 * MIN),
+        said("f5", false, "Koden til porten og nettet:\n```\nPort: 4512#\nWi-Fi: Lund_5G\nKode: blåbær-2026\n```", 20 * MIN),
+        shared,
+        said("f7", true, "Flot! Billetterne til Tivoli ligger på tivoli.dk/billetter", 2 * MIN),
+    ]);
+    s.select(FREJA);
+    s.link_shown(FREJA, "f6");
+    ready(s);
 }
 
 /// Someone speaking, for a voice message: mono at 16 kHz, `secs` long. Syllables of a low voice
