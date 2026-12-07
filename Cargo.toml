@@ -2,6 +2,8 @@
 name = "whatsapp-rune"
 version = "0.1.0"
 edition = "2024"
+# Rune needs a recent Rust; see rust-toolchain.toml.
+rust-version = "1.100"
 publish = false
 
 [dependencies]

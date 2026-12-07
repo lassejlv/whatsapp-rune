@@ -13,6 +13,13 @@ $Name = "WhatsApp Rune"
 $Exe = "whatsapp-rune.exe"
 $Version = (Select-String -Path Cargo.toml -Pattern '^version = "(.*)"' | Select-Object -First 1).Matches[0].Groups[1].Value
 
+# The Rust rust-toolchain.toml names: an older compiler can't build Rune.
+$Toolchain = (Select-String -Path rust-toolchain.toml -Pattern '^channel = "(.*)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+if (Get-Command rustup -ErrorAction SilentlyContinue) {
+    rustup toolchain install $Toolchain --profile minimal --component clippy --component rustfmt
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+}
+
 cargo build --release
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
