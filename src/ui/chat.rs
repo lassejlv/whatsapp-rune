@@ -43,7 +43,8 @@ pub fn header(s: &State, t: &Theme, buttons: f32) -> Toolbar {
         Some(_) if chat.voice => "Recording audio…".to_owned(),
         Some((who, _)) if chat.is_group() => format!("{} is typing", s.person(who)),
         Some(_) => "Typing".to_owned(),
-        None if chat.is_group() => "Group".to_owned(),
+        // How many are in it, once its members are known.
+        None if chat.is_group() => s.group_line(&chat.id),
         None if model::is_hidden(&chat.id) => String::new(),
         None => format!("+{}", model::user_part(&chat.id)),
     };
@@ -111,13 +112,35 @@ pub fn conversation(s: &State, t: &Rc<Theme>) -> El {
     if let Some(bar) = super::call::bar(s, t) {
         page = page.child(bar);
     }
-    page.child(messages(s, chat, t))
-        .child(composer(s, chat, t))
+    let page = page.child(messages(s, chat, t));
+    // A group this account left, or was removed from, takes no messages.
+    if s.left_group(&chat.id) {
+        return page.child(not_a_member(t));
+    }
+    page.child(composer(s, chat, t))
         .on_drop_files(|s: &mut State, files: &[PathBuf], _: &mut Tx| {
             s.dropping = false;
             s.stage(files);
         })
         .on_drop_hover(|s: &mut State, over: bool, _: &mut Tx| s.dropping = over)
+}
+
+/// In place of the composer, in a group this account is no longer in.
+fn not_a_member(t: &Theme) -> El {
+    col()
+        .key("composer-area")
+        .w_full()
+        .px(16.0)
+        .pt(4.0)
+        .pb(16.0)
+        .child(
+            row().key("not-a-member").w_full().h(44.0).center().child(
+                text("You can't send messages to this group because you're no longer a member")
+                    .font(t.font(13.0, 400.0))
+                    .color(t.text_3)
+                    .truncate(),
+            ),
+        )
 }
 
 /// Every message of the chat, of which only the rows near the window are built.

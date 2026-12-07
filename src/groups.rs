@@ -300,6 +300,12 @@ impl State {
             .map(|m| m.role)
     }
 
+    /// Whether this account left a group, or was removed from it: its members are known and
+    /// this account isn't one of them.
+    pub fn left_group(&self, chat: &str) -> bool {
+        self.group(chat).is_some_and(|g| !g.members.is_empty()) && self.my_role(chat).is_none()
+    }
+
     pub fn is_group_admin(&self, chat: &str) -> bool {
         self.my_role(chat).is_some_and(Role::is_admin)
     }
@@ -1236,6 +1242,37 @@ mod tests {
         assert_eq!(state.my_role(GROUP), None);
         assert!(!state.can_edit_group(GROUP) && !state.can_manage(GROUP, FREJA));
         assert_eq!(state.group_line(GROUP), "You're not in this group");
+    }
+
+    #[test]
+    fn a_group_this_account_left_takes_no_messages() {
+        let mut state = linked();
+        state.select(GROUP);
+        with_members(&mut state, Role::Member, false);
+        let mut rt = rune::Runtime::new(
+            state,
+            crate::ui::view,
+            crate::SIZE,
+            rune::Env::new(true, 2.0),
+        );
+        rt.frame(0.016);
+        assert_eq!(rt.state.group_line(GROUP), "4 members");
+        assert!(rt.find("composer").is_some());
+        rt.update(|s, _| {
+            let now = s.clock.now;
+            s.apply(Update::GroupEvent {
+                chat: GROUP.into(),
+                id: "left".into(),
+                ts: now,
+                by: Some(ME_ID.into()),
+                change: Change::Left {
+                    who: vec![ME_ID.into()],
+                },
+            });
+        });
+        rt.frame(0.016);
+        assert!(rt.state.left_group(GROUP));
+        assert!(rt.find("composer").is_none() && rt.find("not-a-member").is_some());
     }
 
     #[test]
