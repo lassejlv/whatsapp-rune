@@ -641,6 +641,8 @@ pub struct Chat {
     pub unread: u32,
     /// Who is typing, by address, and the stamp of that notice (see [`State::set_typing`]).
     pub typing: Option<(String, u64)>,
+    /// The one typing is recording a voice message instead.
+    pub voice: bool,
     /// What was typed here and not sent, kept while another chat is open.
     pub draft: String,
     /// Bumped whenever the messages change in place, so the list rebuilds its rows.
@@ -666,6 +668,7 @@ impl Chat {
             ids: HashSet::new(),
             unread: 0,
             typing: None,
+            voice: false,
             draft: String::new(),
             revision: 0,
             complete: false,
@@ -1774,7 +1777,7 @@ impl State {
         }
         self.cancel_edit();
         // A recording belongs to the chat it was started in: leaving it lets it go.
-        self.recording = None;
+        self.cancel_recording();
         let draft = self.draft.text.clone();
         if let Some(previous) = self.selected.take().and_then(|p| self.chats.get_mut(&p)) {
             previous.draft = draft;
@@ -2805,9 +2808,16 @@ impl State {
     /// Someone started typing in a chat, or (`None`) stopped. The stamp names this notice, so
     /// [`State::typing_expired`] can drop it if "stopped" never comes.
     pub fn set_typing(&mut self, chat: &str, who: Option<String>, stamp: u64) {
+        self.set_activity(chat, who, false, stamp);
+    }
+
+    /// Someone started typing in a chat or (`voice`) recording a voice message there, or
+    /// (`None`) stopped, as for [`State::set_typing`].
+    pub fn set_activity(&mut self, chat: &str, who: Option<String>, voice: bool, stamp: u64) {
         let chat = self.canon(chat.to_owned());
         let who = who.map(|w| self.canon(w));
         if let Some(c) = self.chats.get_mut(&chat) {
+            c.voice = voice && who.is_some();
             c.typing = who.map(|who| (who, stamp));
         }
     }
@@ -2861,6 +2871,7 @@ impl State {
     pub fn restore(&mut self, updates: Vec<Update>) {
         self.apply_all(updates);
         self.settle_ephemeral();
+        self.settle_posts();
         for message in self.chats.values_mut().flat_map(|c| c.messages.iter_mut()) {
             if message.status == Status::Pending {
                 message.status = Status::Failed;

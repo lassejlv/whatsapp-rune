@@ -1,21 +1,28 @@
 //! Status updates: what people posted in the last day, the page that lists them, and the viewer
-//! that shows one person's updates in turn.
+//! that shows one person's updates in turn. This account's own updates are kept under [`ME`]:
+//! those posted from the phone, and those posted here from the composer.
 //!
 //! Updates come from WhatsApp's status feed (see `backend::status`) as [`Change`]s inside
 //! [`Update::Story`], which are logged and replayed like every other update, so a relaunch keeps
 //! what was seen. Nothing older than a day is kept: an update past that is dropped as it is
 //! folded in, at launch, and as the clock moves.
+//!
+//! WhatsApp doesn't work out who an update goes to: the poster names everyone. Here that list is
+//! made from the account's status privacy, as the phone set it ("My contacts", "My contacts
+//! except…", "Only share with…"), and the contacts saved on the phone, which are loaded whole
+//! from the phone once a run, the first time the Status page needs them. When either isn't known
+//! for certain, nothing is posted: an update shown to someone left out is worse than none.
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::Duration;
 
 use rune::image::Image;
-use rune::{Color, ImageCache, Key, KeyEvent, Pixels, Tx};
+use rune::{Color, ImageCache, Key, KeyEvent, Pixels, TextEdit, Tx};
 use serde::{Deserialize, Serialize};
 
 use crate::backend::Command;
-use crate::model::{Kind, Media, State, Update};
+use crate::model::{Kind, ME, Media, State, Update};
 use crate::pictures::from_base64;
 
 /// How long an update stays, in seconds.
@@ -28,6 +35,12 @@ const SHOT: f32 = 720.0;
 const SCALE: f32 = 2.0;
 /// The prefix of a status update's file in the media folder.
 pub const FILE_PREFIX: &str = "status-";
+/// The colours a text update can be written on, as WhatsApp offers them, 0xAARRGGBB.
+pub const BACKGROUNDS: [u32; 8] = [
+    0xFF1E6E4F, 0xFF243640, 0xFF5696FF, 0xFF8B6990, 0xFFC1A03F, 0xFFAE8774, 0xFFFF8A8C, 0xFF26C4DC,
+];
+/// The longest a text update may be, in characters, as WhatsApp allows.
+pub const LONGEST_TEXT: usize = 700;
 
 /// The face a text update was written in. Every one is drawn in the app's own sans: a bold or
 /// typewriter face a little heavier, a script one leaning.
@@ -70,6 +83,113 @@ pub struct Story {
     /// Viewed, here or on another device.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub seen: bool,
+    /// One of this account's own posted from here: who it went to, which WhatsApp needs to
+    /// delete it from the same people. Empty for one posted from the phone.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub audience: Vec<String>,
+    /// One of this account's own: who viewed it, by address.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub viewers: Vec<String>,
+    /// One of this account's own: where posting it from here stands.
+    #[serde(default, skip_serializing_if = "Posting::is_posted")]
+    pub posting: Posting,
+}
+
+/// Where posting one of this account's updates from here stands.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Posting {
+    /// Out, or posted from the phone.
+    #[default]
+    Posted,
+    /// On its way.
+    Sending,
+    /// It didn't go out; it can be tried again.
+    Failed,
+}
+
+impl Posting {
+    fn is_posted(&self) -> bool {
+        *self == Posting::Posted
+    }
+}
+
+/// Who this account's updates are shown to: its status privacy, as set on the phone. A list
+/// holds addresses.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Privacy {
+    /// "My contacts".
+    Contacts,
+    /// "My contacts except…" these.
+    Except(Vec<String>),
+    /// "Only share with…" these.
+    Only(Vec<String>),
+    /// Close friends, a custom list, or a setting this app doesn't know: it isn't followed.
+    Other,
+}
+
+/// Why this account can't post an update from here now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Blocked {
+    Offline,
+    /// The phone hasn't told this computer the status privacy.
+    Privacy,
+    /// The status privacy is one this app can't follow.
+    Unsupported,
+    /// The contacts are on their way from the phone.
+    Loading,
+    /// The contacts couldn't be loaded.
+    Contacts,
+    /// The phone has no contacts for this computer.
+    NoContacts,
+    /// The status privacy shares with no one.
+    Nobody,
+}
+
+impl Blocked {
+    /// Why, in a quiet line.
+    pub fn words(self) -> &'static str {
+        match self {
+            Blocked::Offline => "Posting needs a connection",
+            Blocked::Privacy => "Change your status privacy on your phone once to post from here",
+            Blocked::Unsupported => "Posting from here doesn't support close friends or lists",
+            Blocked::Loading => "Getting your contacts from your phone",
+            Blocked::Contacts => "Your contacts couldn't be loaded, so posting is off",
+            Blocked::NoContacts => "Your phone shared no contacts with this computer",
+            Blocked::Nobody => "Your status privacy shares with no one",
+        }
+    }
+}
+
+/// Who an update goes to under `privacy`, given the saved contacts when every one of them is
+/// known: "My contacts" is all of them, "My contacts except…" all but those, "Only share
+/// with…" just those. Nothing is guessed: without the privacy, or without the contacts where it
+/// needs them, the answer is why not.
+pub fn audience(
+    privacy: Option<&Privacy>,
+    contacts: Option<&HashSet<String>>,
+) -> Result<Vec<String>, Blocked> {
+    let mut people: Vec<String> = match privacy.ok_or(Blocked::Privacy)? {
+        Privacy::Other => return Err(Blocked::Unsupported),
+        Privacy::Only(list) => list.clone(),
+        Privacy::Contacts => contacts.ok_or(Blocked::Contacts)?.iter().cloned().collect(),
+        Privacy::Except(list) => contacts
+            .ok_or(Blocked::Contacts)?
+            .iter()
+            .filter(|c| !list.contains(c))
+            .cloned()
+            .collect(),
+    };
+    people.sort();
+    people.dedup();
+    if people.is_empty() {
+        return Err(match privacy {
+            Some(Privacy::Contacts) if contacts.is_some_and(HashSet::is_empty) => {
+                Blocked::NoContacts
+            }
+            _ => Blocked::Nobody,
+        });
+    }
+    Ok(people)
 }
 
 impl Story {
@@ -116,6 +236,18 @@ pub enum Ask {
     },
     /// Tell the poster these updates were viewed.
     Read { who: String, ids: Vec<String> },
+    /// Post one of this account's updates, named by its local id until WhatsApp gives it one,
+    /// to these people. `privacy` is the setting they were chosen by: the connection checks it
+    /// is still the one WhatsApp has. A photo's or video's file is at its media's `file`.
+    Post {
+        story: Story,
+        audience: Vec<String>,
+        privacy: Privacy,
+    },
+    /// Delete one of this account's updates for the people it went to.
+    Revoke { id: String, audience: Vec<String> },
+    /// Load the contacts saved on the phone again, whole.
+    Contacts,
 }
 
 /// A change to the status updates, logged inside [`Update::Story`].
@@ -133,6 +265,113 @@ pub enum Change {
         id: String,
         media: Media,
     },
+    /// One of this account's updates posted from here went out: the id WhatsApp knows it by,
+    /// who it went to, and its file as WhatsApp keeps it.
+    Sent {
+        local: String,
+        id: String,
+        audience: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        media: Option<Media>,
+    },
+    /// Someone viewed one of this account's updates.
+    Viewed { id: String, who: String },
+    /// A contact was saved on the phone, or (`saved: false`) is no longer saved. Never logged:
+    /// the contacts are loaded again every run.
+    Contact { id: String, saved: bool },
+    /// The contacts are being loaded again (`complete: false`: those known are forgotten), or
+    /// every saved contact is known now. Never logged.
+    Contacts { complete: bool },
+}
+
+/// Where loading the contacts again stands, this run.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Loading {
+    #[default]
+    Idle,
+    Asked,
+    Failed,
+}
+
+/// The update being written in the composer.
+pub struct Compose {
+    /// [`Kind::Text`], [`Kind::Photo`] or [`Kind::Video`].
+    pub kind: Kind,
+    /// A text update's words, or a photo's or video's caption.
+    pub text: TextEdit,
+    /// Which of [`BACKGROUNDS`] a text update is on.
+    pub background: usize,
+    /// A photo's or video's file.
+    pub file: Option<PathBuf>,
+    /// The photo, decoded to show.
+    preview: Option<Image>,
+}
+
+impl Compose {
+    /// A text update's colour, 0xAARRGGBB.
+    pub fn background(&self) -> u32 {
+        BACKGROUNDS[self.background % BACKGROUNDS.len()]
+    }
+
+    /// What it would post as, without its id and time.
+    fn story(&self) -> Story {
+        let text = self.text.text.trim().to_owned();
+        let mut story = Story {
+            kind: self.kind,
+            text,
+            seen: true,
+            ..Story::default()
+        };
+        if self.kind == Kind::Text {
+            let background = self.background();
+            story.background = Some(background);
+            story.ink = Some(ink_of(background));
+        } else {
+            let (w, h) = self.preview().map_or((0, 0), Pixels::size);
+            story.media = Some(Media {
+                file: self.file.as_ref().map(|p| p.to_string_lossy().into_owned()),
+                w,
+                h,
+                ..Media::default()
+            });
+        }
+        story
+    }
+
+    /// A text update's colour and ink, as it will show.
+    pub fn colours(&self) -> (Color, Color) {
+        let background = self.background();
+        (opaque(background), opaque_ink(ink_of(background)))
+    }
+
+    /// Whether there is something to post.
+    pub fn ready(&self) -> bool {
+        match self.kind {
+            Kind::Text => {
+                let words = self.text.text.trim();
+                !words.is_empty() && words.chars().count() <= LONGEST_TEXT
+            }
+            _ => self.file.is_some(),
+        }
+    }
+
+    /// The photo, once it is decoded.
+    pub fn preview(&self) -> Option<&Pixels> {
+        self.preview
+            .as_ref()
+            .filter(|i| i.is_ready() && i.error().is_none())
+            .map(Image::pixels)
+    }
+}
+
+/// The ink a text update is written in on `background`: white, or near-black where white
+/// wouldn't read, 0xAARRGGBB. It is sent with the update, so everyone sees the same.
+fn ink_of(background: u32) -> u32 {
+    if opaque(background).luminance() > 0.4 {
+        0xE0000000
+    } else {
+        0xFFFFFFFF
+    }
 }
 
 /// One person on the Status page.
@@ -176,6 +415,30 @@ pub struct Stories {
     /// The clock second updates were last checked for their age.
     checked: i64,
     shots: Shots,
+    /// Who this account's updates are shown to, as the phone last said; none until it has.
+    pub privacy: Option<Privacy>,
+    /// The contacts saved on the phone, by address: "My contacts" in the status privacy.
+    pub contacts: HashSet<String>,
+    /// Every saved contact is among `contacts`: the list was loaded whole from the phone this
+    /// run, and has been kept up to date since.
+    pub contacts_complete: bool,
+    pub contacts_loading: Loading,
+    /// The menu of what to add is open.
+    pub adding: bool,
+    /// The update being written.
+    pub compose: Option<Compose>,
+    /// Edited in place of the composer's words once it has closed.
+    spare: TextEdit,
+}
+
+impl Stories {
+    /// The composer's words, to edit; a spare field once it has closed.
+    pub fn compose_field(&mut self) -> &mut TextEdit {
+        match &mut self.compose {
+            Some(compose) => &mut compose.text,
+            None => &mut self.spare,
+        }
+    }
 }
 
 /// The pictures of the update on screen and the one after it, decoded larger than a chat's.
@@ -194,6 +457,11 @@ struct Shot {
 /// A colour WhatsApp gives as 0xAARRGGBB, drawn opaque.
 fn opaque(argb: u32) -> Color {
     rune::color::hex(&format!("#{:06x}", argb & 0x00FF_FFFF)).unwrap_or(Color::BLACK)
+}
+
+/// An ink as [`ink_of`] gives it, with its own alpha.
+fn opaque_ink(argb: u32) -> Color {
+    opaque(argb).alpha((argb >> 24) as f32 / 255.0)
 }
 
 /// "Just now", "1 minute ago", "3 hours ago".
@@ -227,17 +495,30 @@ impl State {
                     return;
                 }
                 let who = self.aliases.get(&who).cloned().unwrap_or(who);
+                let mut story = story;
+                // This account's own are never unseen.
+                story.seen |= who == ME;
                 let list = self.stories.by.entry(who).or_default();
                 match list.iter_mut().find(|s| s.id == story.id) {
                     // The same update again (a relaunch, or history after the live copy): it
-                    // stays seen, and keeps the file already fetched.
+                    // stays seen, and keeps the file already fetched and who viewed it.
                     Some(kept) => {
                         let seen = kept.seen || story.seen;
                         let file = kept.media.as_ref().and_then(|m| m.file.clone());
+                        let audience = std::mem::take(&mut kept.audience);
+                        let viewers = std::mem::take(&mut kept.viewers);
                         *kept = story;
                         kept.seen = seen;
                         if let Some(media) = kept.media.as_mut().filter(|m| m.file.is_none()) {
                             media.file = file;
+                        }
+                        if kept.audience.is_empty() {
+                            kept.audience = audience;
+                        }
+                        for who in viewers {
+                            if !kept.viewers.contains(&who) {
+                                kept.viewers.push(who);
+                            }
                         }
                     }
                     None => insert_story(list, story),
@@ -287,6 +568,63 @@ impl State {
                 }
                 if self.stories.viewer.as_ref().is_some_and(|v| v.id == id) {
                     self.play_story();
+                }
+            }
+            Change::Sent {
+                local,
+                id,
+                audience,
+                media,
+            } => {
+                let Some(story) = self
+                    .stories
+                    .by
+                    .get_mut(ME)
+                    .and_then(|list| list.iter_mut().find(|s| s.id == local))
+                else {
+                    return;
+                };
+                story.id = id.clone();
+                story.audience = audience;
+                story.posting = Posting::Posted;
+                if let Some(media) = media {
+                    story.media = Some(media);
+                }
+                let shots = &mut self.stories.shots.shown;
+                if let Some(shot) = shots.remove(&local) {
+                    shots.insert(id.clone(), shot);
+                }
+                if let Some(v) = self.stories.viewer.as_mut().filter(|v| v.id == local) {
+                    v.id = id;
+                }
+            }
+            Change::Viewed { id, who } => {
+                let who = self.aliases.get(&who).cloned().unwrap_or(who);
+                if let Some(story) = self
+                    .stories
+                    .by
+                    .get_mut(ME)
+                    .and_then(|list| list.iter_mut().find(|s| s.id == id))
+                    && !story.viewers.contains(&who)
+                {
+                    story.viewers.push(who);
+                }
+            }
+            Change::Contact { id, saved } => {
+                let id = self.aliases.get(&id).cloned().unwrap_or(id);
+                if saved {
+                    self.stories.contacts.insert(id);
+                } else {
+                    self.stories.contacts.remove(&id);
+                }
+            }
+            Change::Contacts { complete } => {
+                if complete {
+                    self.stories.contacts_complete = true;
+                    self.stories.contacts_loading = Loading::Idle;
+                } else {
+                    self.stories.contacts.clear();
+                    self.stories.contacts_complete = false;
                 }
             }
         }
@@ -355,8 +693,23 @@ impl State {
             .collect()
     }
 
-    /// Two addresses are one person: the updates under `from` go to `to`.
+    /// Two addresses are one person: the updates under `from` go to `to`, and so does what
+    /// is known of them as a contact and a viewer.
     pub(crate) fn alias_stories(&mut self, from: &str, to: &str) {
+        if self.stories.contacts.remove(from) {
+            self.stories.contacts.insert(to.to_owned());
+        }
+        if let Some(Privacy::Except(list) | Privacy::Only(list)) = &mut self.stories.privacy {
+            for who in list.iter_mut().filter(|w| *w == from) {
+                *who = to.to_owned();
+            }
+        }
+        for story in self.stories.by.get_mut(ME).into_iter().flatten() {
+            for who in story.viewers.iter_mut().filter(|w| *w == from) {
+                *who = to.to_owned();
+            }
+            story.viewers.dedup();
+        }
         if let Some(list) = self.stories.by.remove(from) {
             let into = self.stories.by.entry(to.to_owned()).or_default();
             for story in list {
@@ -384,13 +737,14 @@ impl State {
         }
     }
 
-    /// The people with updates: those with something unseen first, then the rest, each part
-    /// latest first.
+    /// The people with updates, this account aside: those with something unseen first, then the
+    /// rest, each part latest first.
     pub fn posters(&self) -> Vec<Poster<'_>> {
         let mut posters: Vec<Poster<'_>> = self
             .stories
             .by
             .iter()
+            .filter(|(who, _)| who.as_str() != ME)
             .filter_map(|(who, list)| {
                 Some(Poster {
                     who,
@@ -410,7 +764,12 @@ impl State {
 
     /// Whether anyone has an update not viewed yet.
     pub fn has_unseen_stories(&self) -> bool {
-        self.stories.by.values().flatten().any(|s| !s.seen)
+        self.stories
+            .by
+            .iter()
+            .filter(|(who, _)| who.as_str() != ME)
+            .flat_map(|(_, list)| list)
+            .any(|s| !s.seen)
     }
 
     /// Opens the Status page over the chats.
@@ -419,12 +778,287 @@ impl State {
         self.stories.open = true;
         self.settings_open = false;
         self.menu = None;
+        if self.stories.contacts_loading == Loading::Failed {
+            self.stories.contacts_loading = Loading::Idle;
+        }
+        self.want_contacts();
     }
 
-    /// Closes the Status page, and the viewer with it.
+    /// Closes the Status page, and the viewer and the composer with it.
     pub fn close_status(&mut self) {
         self.close_viewer();
+        self.stories.compose = None;
+        self.stories.adding = false;
         self.stories.open = false;
+    }
+
+    /// Who an update posted now is shown to, in a few words; or why nothing can be posted.
+    pub fn audience_words(&self) -> Result<String, Blocked> {
+        let people = self.status_audience()?;
+        Ok(match &self.stories.privacy {
+            Some(Privacy::Except(list)) => match list.len() {
+                1 => "Shared with your contacts except 1 person".to_owned(),
+                n => format!("Shared with your contacts except {n} people"),
+            },
+            Some(Privacy::Only(_)) => match people.as_slice() {
+                [one] => format!("Shared with {}", self.person(one)),
+                many => format!("Shared with {} people", many.len()),
+            },
+            _ => "Shared with your contacts".to_owned(),
+        })
+    }
+
+    /// This account's own updates from the last day, oldest first.
+    pub fn my_stories(&self) -> &[Story] {
+        self.stories.by.get(ME).map_or(&[], Vec::as_slice)
+    }
+
+    fn my_story(&mut self, id: &str) -> Option<&mut Story> {
+        self.stories.by.get_mut(ME)?.iter_mut().find(|s| s.id == id)
+    }
+
+    /// The phone said who this account's updates are shown to, or (`None`) has said nothing
+    /// to this computer. It is said again with every connection.
+    pub fn set_privacy(&mut self, privacy: Option<Privacy>) {
+        self.stories.privacy = privacy;
+        if self.stories.contacts_loading == Loading::Failed {
+            self.stories.contacts_loading = Loading::Idle;
+        }
+        self.want_contacts();
+    }
+
+    /// Asks for the saved contacts again, whole, when the status privacy needs them and they
+    /// aren't all known: once a run, while the Status page is open.
+    fn want_contacts(&mut self) {
+        let needed = matches!(
+            self.stories.privacy,
+            Some(Privacy::Contacts | Privacy::Except(_))
+        );
+        if needed
+            && self.stories.open
+            && self.online
+            && !self.stories.contacts_complete
+            && self.stories.contacts_loading == Loading::Idle
+        {
+            self.stories.contacts_loading = Loading::Asked;
+            self.send(Command::Story(Ask::Contacts));
+        }
+    }
+
+    /// Loading the contacts again failed, or stopped with the connection: posting stays off
+    /// until the next try.
+    pub fn contacts_failed(&mut self) {
+        if self.stories.contacts_loading == Loading::Asked {
+            self.stories.contacts_loading = Loading::Failed;
+        }
+    }
+
+    /// Who an update posted now goes to, never this account itself; or why nothing can be
+    /// posted.
+    pub fn status_audience(&self) -> Result<Vec<String>, Blocked> {
+        if !self.online {
+            return Err(Blocked::Offline);
+        }
+        let contacts = self
+            .stories
+            .contacts_complete
+            .then_some(&self.stories.contacts);
+        let me = self.me.as_ref().map(|(id, _)| id.as_str());
+        let mut people =
+            audience(self.stories.privacy.as_ref(), contacts).map_err(|why| {
+                match (why, self.stories.contacts_loading) {
+                    (Blocked::Contacts, Loading::Failed) => Blocked::Contacts,
+                    (Blocked::Contacts, _) => Blocked::Loading,
+                    (why, _) => why,
+                }
+            })?;
+        people.retain(|p| Some(p.as_str()) != me && p != ME);
+        if people.is_empty() {
+            return Err(Blocked::Nobody);
+        }
+        Ok(people)
+    }
+
+    /// Opens the menu of what to add to My status, or closes it.
+    pub fn toggle_adding(&mut self) {
+        self.stories.adding = !self.stories.adding && self.status_audience().is_ok();
+    }
+
+    /// Opens the composer for a text update, on a colour of its own.
+    pub fn compose_text(&mut self) {
+        self.stories.adding = false;
+        self.close_viewer();
+        let mut text = TextEdit::new("");
+        text.focused = true;
+        self.stories.compose = Some(Compose {
+            kind: Kind::Text,
+            text,
+            background: self.clock.now.unsigned_abs() as usize % BACKGROUNDS.len(),
+            file: None,
+            preview: None,
+        });
+    }
+
+    /// Opens the composer for a photo or a video picked from this computer. Anything else is
+    /// left alone.
+    pub fn compose_media(&mut self, path: PathBuf) {
+        self.stories.adding = false;
+        let kind = match crate::model::kind_of_file(&path) {
+            kind @ (Kind::Photo | Kind::Video) => kind,
+            _ => return,
+        };
+        self.close_viewer();
+        let preview = (kind == Kind::Photo).then(|| {
+            let waker = self.waker();
+            let cache = self.stories.shots.cache.get_or_insert_with(|| {
+                ImageCache::new(waker.unwrap_or_else(|| std::sync::Arc::new(|| {})))
+            });
+            cache.file_scaled(&path, SHOT, SCALE)
+        });
+        let mut text = TextEdit::new("");
+        text.focused = true;
+        self.stories.compose = Some(Compose {
+            kind,
+            text,
+            background: 0,
+            file: Some(path),
+            preview,
+        });
+    }
+
+    /// The text update's next colour.
+    pub fn next_background(&mut self) {
+        if let Some(compose) = self.stories.compose.as_mut() {
+            compose.background = (compose.background + 1) % BACKGROUNDS.len();
+        }
+    }
+
+    pub fn close_compose(&mut self) {
+        self.stories.compose = None;
+    }
+
+    /// Posts what the composer holds: it shows in My status at once, waiting to go, and goes to
+    /// everyone the status privacy shares with. Nothing happens while that isn't known.
+    pub fn post_status(&mut self) {
+        let Some(story) = self
+            .stories
+            .compose
+            .as_ref()
+            .filter(|c| c.ready())
+            .map(Compose::story)
+        else {
+            return;
+        };
+        let (Ok(audience), Some(privacy)) = (self.status_audience(), self.stories.privacy.clone())
+        else {
+            return;
+        };
+        let story = Story {
+            id: self.local_id(),
+            ts: self.clock.now,
+            posting: Posting::Sending,
+            ..story
+        };
+        self.stories.compose = None;
+        let update = Update::Story(Change::Posted {
+            who: ME.to_owned(),
+            story: story.clone(),
+        });
+        if let Some(store) = &self.store {
+            store.append(vec![update.clone()]);
+        }
+        self.apply(update);
+        self.send(Command::Story(Ask::Post {
+            story,
+            audience,
+            privacy,
+        }));
+    }
+
+    /// An update posted from here didn't go out.
+    pub fn story_post_failed(&mut self, local: &str) {
+        if let Some(story) = self.my_story(local) {
+            story.posting = Posting::Failed;
+        }
+    }
+
+    /// Tries an update that didn't go out once more.
+    pub fn retry_status(&mut self, id: &str) {
+        let Some(story) = self
+            .my_stories()
+            .iter()
+            .find(|s| s.id == id && s.posting == Posting::Failed)
+            .cloned()
+        else {
+            return;
+        };
+        let (Ok(audience), Some(privacy)) = (self.status_audience(), self.stories.privacy.clone())
+        else {
+            return;
+        };
+        if let Some(kept) = self.my_story(id) {
+            kept.posting = Posting::Sending;
+        }
+        self.send(Command::Story(Ask::Post {
+            story: Story {
+                posting: Posting::Sending,
+                ..story
+            },
+            audience,
+            privacy,
+        }));
+    }
+
+    /// Whether one of this account's updates can be deleted now: one that didn't go out at
+    /// any time; one that did while connected, and one posted from the phone once who it went
+    /// to can be worked out.
+    pub fn can_delete_status(&self, story: &Story) -> bool {
+        match story.posting {
+            Posting::Sending => false,
+            Posting::Failed => true,
+            Posting::Posted => {
+                self.online && (!story.audience.is_empty() || self.status_audience().is_ok())
+            }
+        }
+    }
+
+    /// Deletes one of this account's updates: here at once, and for everyone it went to.
+    pub fn delete_status(&mut self, id: &str) {
+        let Some(story) = self.my_stories().iter().find(|s| s.id == id).cloned() else {
+            return;
+        };
+        if !self.can_delete_status(&story) {
+            return;
+        }
+        let audience = if story.audience.is_empty() {
+            self.status_audience().unwrap_or_default()
+        } else {
+            story.audience.clone()
+        };
+        let update = Update::Story(Change::Revoked {
+            who: ME.to_owned(),
+            id: id.to_owned(),
+        });
+        if let Some(store) = &self.store {
+            store.append(vec![update.clone()]);
+        }
+        self.apply(update);
+        if story.posting == Posting::Posted {
+            self.send(Command::Story(Ask::Revoke {
+                id: id.to_owned(),
+                audience,
+            }));
+        }
+    }
+
+    /// After a relaunch, nothing posted from here is still on its way: what was is marked as
+    /// not posted, to be tried again.
+    pub(crate) fn settle_posts(&mut self) {
+        for story in self.stories.by.get_mut(ME).into_iter().flatten() {
+            if story.posting == Posting::Sending {
+                story.posting = Posting::Failed;
+            }
+        }
     }
 
     pub fn toggle_status(&mut self) {
@@ -781,6 +1415,8 @@ impl State {
     pub fn status_key(&mut self, ev: &KeyEvent) -> bool {
         let viewing = self.stories.viewer.is_some();
         match ev.key {
+            Key::Escape if self.stories.adding => self.stories.adding = false,
+            Key::Escape if self.stories.compose.is_some() => self.close_compose(),
             Key::Escape if viewing => self.close_viewer(),
             Key::Escape => self.close_status(),
             Key::Right if viewing => self.story_forward(),
@@ -793,6 +1429,14 @@ impl State {
     /// Blocks until the pictures of the update on screen are decoded, so a rendered scene
     /// shows them.
     pub fn wait_stories(&self) {
+        if let Some(preview) = self
+            .stories
+            .compose
+            .as_ref()
+            .and_then(|c| c.preview.as_ref())
+        {
+            let _ = preview.wait();
+        }
         for shot in self.stories.shots.shown.values() {
             for image in shot.thumb.iter().chain(shot.full.iter().map(|(_, i)| i)) {
                 let _ = image.wait();
@@ -1166,5 +1810,440 @@ mod tests {
             .find(|p| p.who == MADS)
             .map(|p| p.unseen);
         assert_eq!(viewed, Some(false), "Mads moves below Viewed");
+    }
+
+    // This account's own updates, and who they go to.
+
+    use crate::backend::Backend;
+    use tokio::sync::mpsc::UnboundedReceiver;
+
+    const LID: &str = "88112233445566@lid";
+
+    fn set(list: &[&str]) -> HashSet<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
+    fn list(list: &[&str]) -> Vec<String> {
+        let mut out: Vec<String> = list.iter().map(|s| s.to_string()).collect();
+        out.sort();
+        out
+    }
+
+    #[test]
+    fn the_audience_follows_each_privacy_mode() {
+        let contacts = set(&[ASTRID, MADS, MOR]);
+        assert_eq!(
+            audience(Some(&Privacy::Contacts), Some(&contacts)),
+            Ok(list(&[ASTRID, MADS, MOR])),
+            "My contacts: every one of them"
+        );
+        assert_eq!(
+            audience(Some(&Privacy::Except(vec![MADS.into()])), Some(&contacts)),
+            Ok(list(&[ASTRID, MOR])),
+            "My contacts except…: all but those"
+        );
+        assert_eq!(
+            audience(Some(&Privacy::Only(vec![MOR.into(), LID.into()])), None),
+            Ok(list(&[MOR, LID])),
+            "Only share with…: just those, contacts or not known"
+        );
+    }
+
+    #[test]
+    fn without_the_privacy_or_every_contact_nothing_is_guessed() {
+        let contacts = set(&[ASTRID, MADS]);
+        assert_eq!(audience(None, Some(&contacts)), Err(Blocked::Privacy));
+        assert_eq!(
+            audience(Some(&Privacy::Contacts), None),
+            Err(Blocked::Contacts)
+        );
+        assert_eq!(
+            audience(Some(&Privacy::Except(vec![MADS.into()])), None),
+            Err(Blocked::Contacts),
+            "not everyone left over is known"
+        );
+        assert_eq!(
+            audience(Some(&Privacy::Other), Some(&contacts)),
+            Err(Blocked::Unsupported),
+            "close friends or a list"
+        );
+        assert_eq!(
+            audience(Some(&Privacy::Contacts), Some(&HashSet::new())),
+            Err(Blocked::NoContacts)
+        );
+        assert_eq!(
+            audience(
+                Some(&Privacy::Except(vec![ASTRID.into(), MADS.into()])),
+                Some(&contacts)
+            ),
+            Err(Blocked::Nobody)
+        );
+        assert_eq!(
+            audience(Some(&Privacy::Only(Vec::new())), None),
+            Err(Blocked::Nobody)
+        );
+    }
+
+    /// Who the connection was asked to post to, and to delete for, in order; and whether the
+    /// contacts were asked for.
+    #[derive(Debug, PartialEq)]
+    enum Asked {
+        Post(Box<Story>, Vec<String>, Privacy),
+        Revoke(String, Vec<String>),
+        Contacts,
+    }
+
+    fn asked(sent: &mut UnboundedReceiver<Command>) -> Vec<Asked> {
+        let mut out = Vec::new();
+        while let Ok(command) = sent.try_recv() {
+            match command {
+                Command::Story(Ask::Post {
+                    story,
+                    audience,
+                    privacy,
+                }) => out.push(Asked::Post(Box::new(story), audience, privacy)),
+                Command::Story(Ask::Revoke { id, audience }) => {
+                    out.push(Asked::Revoke(id, audience))
+                }
+                Command::Story(Ask::Contacts) => out.push(Asked::Contacts),
+                _ => {}
+            }
+        }
+        out
+    }
+
+    /// A linked account whose status privacy is My contacts and whose contacts are all known,
+    /// with what it asks of the connection kept.
+    fn poster() -> (State, UnboundedReceiver<Command>) {
+        let mut state = linked();
+        let (backend, sent) = Backend::capture();
+        state.backend = Some(backend);
+        for id in [ASTRID, MADS, MOR] {
+            state.apply(Update::Story(Change::Contact {
+                id: id.into(),
+                saved: true,
+            }));
+        }
+        state.apply(Update::Story(Change::Contacts { complete: true }));
+        state.set_privacy(Some(Privacy::Contacts));
+        (state, sent)
+    }
+
+    fn write(state: &mut State, words: &str) {
+        state.compose_text();
+        if let Some(compose) = state.stories.compose.as_mut() {
+            compose.text = TextEdit::new(words);
+        }
+    }
+
+    #[test]
+    fn posting_shows_the_update_in_my_status_at_once_and_sends_it_to_the_audience() {
+        let (mut state, mut sent) = poster();
+        write(&mut state, "  God søndag fra Amager ");
+        state.post_status();
+        assert!(state.stories.compose.is_none(), "the composer closes");
+        let mine = state.my_stories().to_vec();
+        assert_eq!(mine.len(), 1);
+        let story = &mine[0];
+        assert_eq!(
+            (story.kind, story.text.as_str(), story.posting),
+            (Kind::Text, "God søndag fra Amager", Posting::Sending)
+        );
+        assert!(story.background.is_some() && story.ink.is_some());
+        assert!(
+            state.posters().is_empty(),
+            "this account isn't one of the others"
+        );
+        assert!(!state.has_unseen_stories());
+        let asked = asked(&mut sent);
+        let [Asked::Post(posted, audience, privacy)] = asked.as_slice() else {
+            panic!("one post: {asked:?}");
+        };
+        assert_eq!(posted.id, story.id);
+        assert_eq!(*audience, list(&[ASTRID, MADS, MOR]));
+        assert_eq!(*privacy, Privacy::Contacts);
+
+        // WhatsApp took it: it goes by its own id, and keeps who it went to for deleting it.
+        state.apply(Update::Story(Change::Sent {
+            local: story.id.clone(),
+            id: "3EB0MINE".into(),
+            audience: vec![LID.into()],
+            media: None,
+        }));
+        let story = &state.my_stories()[0];
+        assert_eq!(
+            (story.id.as_str(), story.posting),
+            ("3EB0MINE", Posting::Posted)
+        );
+        assert_eq!(story.audience, [LID]);
+
+        // Someone viewed it, twice; then someone else.
+        for who in [ASTRID, ASTRID, MADS] {
+            state.apply(Update::Story(Change::Viewed {
+                id: "3EB0MINE".into(),
+                who: who.into(),
+            }));
+        }
+        assert_eq!(state.my_stories()[0].viewers, [ASTRID, MADS]);
+
+        // A relaunch keeps it all, and a day later it is gone.
+        let mut relaunched = State::new();
+        relaunched.clock = state.clock;
+        relaunched.restore(state.snapshot());
+        assert_eq!(relaunched.my_stories(), state.my_stories());
+        state.clock.now += DAY + 1;
+        state.expire_stories();
+        assert!(state.my_stories().is_empty());
+    }
+
+    #[test]
+    fn deleting_my_update_takes_it_back_from_everyone_it_went_to() {
+        let (mut state, mut sent) = poster();
+        write(&mut state, "Hej");
+        state.post_status();
+        let local = state.my_stories()[0].id.clone();
+        state.apply(Update::Story(Change::Sent {
+            local,
+            id: "3EB0GONE".into(),
+            audience: vec![LID.into()],
+            media: None,
+        }));
+        asked(&mut sent);
+        assert!(state.can_delete_status(&state.my_stories()[0]));
+        state.delete_status("3EB0GONE");
+        assert!(state.my_stories().is_empty());
+        assert_eq!(
+            asked(&mut sent),
+            [Asked::Revoke("3EB0GONE".into(), vec![LID.into()])]
+        );
+        let mut relaunched = State::new();
+        relaunched.clock = state.clock;
+        relaunched.restore(state.snapshot());
+        assert!(relaunched.my_stories().is_empty(), "it stays gone");
+    }
+
+    #[test]
+    fn posting_is_off_while_the_audience_is_unknown() {
+        let mut state = linked();
+        let (backend, mut sent) = Backend::capture();
+        state.backend = Some(backend);
+        state.open_status();
+        // The phone never said the status privacy.
+        assert_eq!(state.status_audience(), Err(Blocked::Privacy));
+        state.toggle_adding();
+        assert!(!state.stories.adding, "nothing to add from");
+        write(&mut state, "Hej");
+        state.post_status();
+        assert!(state.my_stories().is_empty());
+
+        // My contacts, but the contacts are still on their way: they are asked for, once.
+        state.set_privacy(Some(Privacy::Contacts));
+        assert_eq!(state.status_audience(), Err(Blocked::Loading));
+        state.post_status();
+        assert!(state.my_stories().is_empty());
+        assert_eq!(asked(&mut sent), [Asked::Contacts]);
+        state.open_status();
+        assert!(asked(&mut sent).is_empty(), "asked once");
+
+        // Loading them failed: posting stays off, and says so.
+        state.contacts_failed();
+        assert_eq!(state.status_audience(), Err(Blocked::Contacts));
+        state.post_status();
+        assert!(state.my_stories().is_empty());
+
+        // Close friends or a list isn't followed.
+        state.set_privacy(Some(Privacy::Other));
+        assert_eq!(state.status_audience(), Err(Blocked::Unsupported));
+
+        // Without a connection, nothing either.
+        state.set_privacy(Some(Privacy::Only(vec![ASTRID.into()])));
+        assert!(state.status_audience().is_ok());
+        state.online = false;
+        assert_eq!(state.status_audience(), Err(Blocked::Offline));
+        state.post_status();
+        assert!(state.my_stories().is_empty());
+        assert!(asked(&mut sent).is_empty());
+    }
+
+    #[test]
+    fn this_account_is_never_in_its_own_audience() {
+        let (mut state, _sent) = poster();
+        let me = state.me.clone().expect("linked").0;
+        state.apply(Update::Story(Change::Contact {
+            id: me.clone(),
+            saved: true,
+        }));
+        assert!(!state.status_audience().unwrap().contains(&me));
+        state.set_privacy(Some(Privacy::Only(vec![me])));
+        assert_eq!(state.status_audience(), Err(Blocked::Nobody));
+    }
+
+    #[test]
+    fn loading_the_contacts_again_starts_from_nothing() {
+        let (mut state, _sent) = poster();
+        assert!(state.status_audience().is_ok());
+        state.apply(Update::Story(Change::Contacts { complete: false }));
+        assert!(state.stories.contacts.is_empty());
+        assert_eq!(state.status_audience(), Err(Blocked::Loading));
+        state.apply(Update::Story(Change::Contact {
+            id: MADS.into(),
+            saved: true,
+        }));
+        state.apply(Update::Story(Change::Contact {
+            id: MOR.into(),
+            saved: true,
+        }));
+        state.apply(Update::Story(Change::Contact {
+            id: MOR.into(),
+            saved: false,
+        }));
+        state.apply(Update::Story(Change::Contacts { complete: true }));
+        assert_eq!(state.status_audience(), Ok(vec![MADS.to_owned()]));
+        // A hidden address that turns out to be a contact's follows them.
+        state.apply(Update::Story(Change::Contact {
+            id: LID.into(),
+            saved: true,
+        }));
+        state.apply(Update::Alias {
+            from: LID.into(),
+            to: ASTRID.into(),
+        });
+        assert_eq!(state.status_audience(), Ok(list(&[ASTRID, MADS])));
+    }
+
+    #[test]
+    fn a_post_that_did_not_go_out_can_be_tried_again() {
+        let (mut state, mut sent) = poster();
+        write(&mut state, "Hej");
+        state.post_status();
+        let id = state.my_stories()[0].id.clone();
+        asked(&mut sent);
+        state.story_post_failed(&id);
+        assert_eq!(state.my_stories()[0].posting, Posting::Failed);
+        state.retry_status(&id);
+        assert_eq!(state.my_stories()[0].posting, Posting::Sending);
+        assert!(matches!(asked(&mut sent).as_slice(), [Asked::Post(story, ..)] if story.id == id));
+        // A relaunch while it was on its way shows it as not posted.
+        let mut relaunched = State::new();
+        relaunched.clock = state.clock;
+        relaunched.restore(state.snapshot());
+        assert_eq!(relaunched.my_stories()[0].posting, Posting::Failed);
+        // One that never went out is deleted here only.
+        state.story_post_failed(&id);
+        state.delete_status(&id);
+        assert!(state.my_stories().is_empty());
+        assert!(asked(&mut sent).is_empty());
+    }
+
+    #[test]
+    fn my_updates_from_the_phone_are_listed_as_mine() {
+        let mut state = linked();
+        let now = state.clock.now;
+        post(&mut state, ME, text("phone1", now - 600));
+        assert_eq!(state.my_stories().len(), 1);
+        assert!(state.my_stories()[0].seen, "never unseen");
+        assert!(state.posters().is_empty());
+        state.apply(Update::Story(Change::Viewed {
+            id: "phone1".into(),
+            who: MOR.into(),
+        }));
+        // The same update again (history after the live copy) keeps who viewed it.
+        post(&mut state, ME, text("phone1", now - 600));
+        assert_eq!(state.my_stories()[0].viewers, [MOR]);
+        // It went out from the phone: who it went to isn't known here, so deleting it needs
+        // the audience now.
+        assert!(!state.can_delete_status(&state.my_stories()[0]));
+        state.set_privacy(Some(Privacy::Only(vec![ASTRID.into()])));
+        assert!(state.can_delete_status(&state.my_stories()[0]));
+    }
+
+    /// The window over the sample updates and this account's own, with what it asks of the
+    /// connection kept.
+    fn my_window() -> (rune::Runtime<State>, UnboundedReceiver<Command>) {
+        let mut state = crate::sample::with_my_status(with_stories(linked()));
+        let (backend, sent) = Backend::capture();
+        state.backend = Some(backend);
+        state.open_status();
+        let mut rt = rune::Runtime::new(
+            state,
+            crate::ui::view,
+            crate::SIZE,
+            rune::Env::new(true, 2.0),
+        );
+        rt.on_key = Some(crate::on_key);
+        rt.frame(0.0);
+        (rt, sent)
+    }
+
+    #[test]
+    fn a_text_update_is_written_on_a_colour_and_posted_from_the_page() {
+        let (mut rt, mut sent) = my_window();
+        assert!(rt.find("status-mine").is_some(), "My status leads the list");
+        rt.try_click("status-add").expect("the add button");
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.stories.adding);
+        rt.try_click("status-add-text").expect("Text in the menu");
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("status-text").is_some(), "the composer");
+        assert!(
+            rt.accessibility_json()
+                .to_string()
+                .contains("Shared with your contacts")
+        );
+        let first = rt.state.stories.compose.as_ref().unwrap().background;
+        rt.try_click("status-colour").expect("the colour button");
+        assert_ne!(rt.state.stories.compose.as_ref().unwrap().background, first);
+        // Nothing written: Post waits.
+        rt.try_click("status-post").ok();
+        assert_eq!(rt.state.my_stories().len(), 2);
+        rt.update(|s, _| {
+            if let Some(compose) = s.stories.compose.as_mut() {
+                compose.text = TextEdit::new("Kaffe på altanen");
+            }
+        });
+        rt.frame(1.0 / 60.0);
+        rt.try_click("status-post").expect("Post");
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.my_stories().len(), 3);
+        assert!(rt.find("status-column").is_some(), "back on the list");
+        assert!(
+            asked(&mut sent)
+                .iter()
+                .any(|a| matches!(a, Asked::Post(story, ..) if story.text == "Kaffe på altanen"))
+        );
+    }
+
+    #[test]
+    fn my_status_says_why_posting_is_off_and_adding_waits() {
+        let mut state = with_stories(linked());
+        state.open_status();
+        let mut rt = rune::Runtime::new(
+            state,
+            crate::ui::view,
+            crate::SIZE,
+            rune::Env::new(true, 2.0),
+        );
+        rt.frame(0.0);
+        let said = rt.accessibility_json().to_string();
+        assert!(said.contains(Blocked::Privacy.words()), "{said}");
+        rt.try_click("status-add").ok();
+        rt.frame(1.0 / 60.0);
+        assert!(!rt.state.stories.adding);
+    }
+
+    #[test]
+    fn my_own_update_shows_who_viewed_it_and_can_be_deleted_from_the_viewer() {
+        let (mut rt, _sent) = my_window();
+        rt.try_click("status-mine").expect("My status");
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            rt.state
+                .current_story()
+                .map(|(who, s)| (who, s.id.as_str())),
+            Some((ME, "me1"))
+        );
+        assert!(rt.find("status-views").is_some());
+        assert!(rt.accessibility_json().to_string().contains("3 views"));
+        assert!(rt.find("status-delete").is_some());
     }
 }
