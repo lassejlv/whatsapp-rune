@@ -12,6 +12,7 @@ mod media;
 mod people;
 mod presence;
 mod protocol;
+pub mod record;
 mod send;
 mod session;
 pub mod video;

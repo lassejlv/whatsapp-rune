@@ -138,6 +138,9 @@ pub struct Media {
     /// A video that plays as a GIF: silent, looping, on its own.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub gif: bool,
+    /// How loud a voice message is along its length: 64 points, 0 to 100, base64.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waveform: Option<String>,
 }
 
 impl Media {
@@ -780,6 +783,8 @@ pub struct State {
     pub audio_listed: AudioListed,
     /// Favourite stickers and GIFs, latest first.
     pub favorites: Vec<Favorite>,
+    /// The voice message being recorded in the composer.
+    pub recording: Option<crate::voice::Recording>,
     /// The sticker and GIF picker above the composer, when it is open.
     pub picker: Option<Picker>,
     /// GIFs playing in the open chat, by message id, the latest started last. A few at most.
@@ -863,6 +868,7 @@ impl State {
             devices: None,
             audio_listed: AudioListed::default(),
             favorites: Vec::new(),
+            recording: None,
             picker: None,
             gifs: Vec::new(),
             fetching_favorites: HashSet::new(),
@@ -1642,6 +1648,8 @@ impl State {
             return;
         }
         self.cancel_edit();
+        // A recording belongs to the chat it was started in: leaving it lets it go.
+        self.recording = None;
         let draft = self.draft.text.clone();
         if let Some(previous) = self.selected.take().and_then(|p| self.chats.get_mut(&p)) {
             previous.draft = draft;
@@ -2715,6 +2723,7 @@ impl State {
         self.avatars.clear();
         self.custom.clear();
         self.call = None;
+        self.recording = None;
         self.favorites.clear();
         self.fetching_favorites.clear();
         self.picker = None;

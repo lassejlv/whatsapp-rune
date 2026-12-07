@@ -99,6 +99,7 @@ pub(super) async fn attach(
         thumb: out.thumb.as_deref().map(to_base64).or(media.thumb.clone()),
         file: kept,
         gif: media.gif,
+        waveform: media.waveform.clone(),
     };
     let caption = Some(message.text.clone()).filter(|t| !t.is_empty());
     let context = context.map(Box::new);
@@ -142,6 +143,9 @@ pub(super) async fn attach(
                 .with_ptt(kind == Kind::Voice);
             if media.secs > 0 {
                 options = options.with_duration_seconds(media.secs);
+            }
+            if let Some(waveform) = media.waveform.as_deref().and_then(from_base64) {
+                options = options.with_waveform(waveform);
             }
             if let Some(context) = context {
                 options = options.with_context_info(context);

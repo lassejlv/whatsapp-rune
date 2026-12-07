@@ -23,6 +23,7 @@ mod stickers;
 mod store;
 mod time;
 mod ui;
+mod voice;
 
 use std::sync::LazyLock;
 
@@ -76,7 +77,8 @@ fn setup(s: &mut State, waker: rune::Waker) {
 fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     let sound = s.tick_sound(tx);
     let devices = s.take_audio_devices();
-    s.tick_call(now, tx) || sound || devices
+    let recording = s.tick_recording(tx);
+    s.tick_call(now, tx) || sound || devices || recording
 }
 
 fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
@@ -108,6 +110,10 @@ fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
     if ev.key == Key::Escape && s.searching {
         s.close_search();
+        return true;
+    }
+    if ev.key == Key::Escape && s.recording.is_some() {
+        s.cancel_recording();
         return true;
     }
     if ev.key == Key::Escape && s.picker.is_some() {
@@ -1610,7 +1616,7 @@ mod tests {
             "2 unread",
             "Search",
             "Message Astrid Holm",
-            "Send",
+            "Record voice message",
             "You: Skal jeg tage noget med i morgen?",
             "Delivered",
             "Attach files",

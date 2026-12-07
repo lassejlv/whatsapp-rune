@@ -232,6 +232,13 @@ pub const SCENES: &[Scene] = &[
         s.send_pick(Kind::Sticker, &sun);
         ready(s);
     }),
+    ("recording", |s| {
+        open(s, ASTRID);
+        s.start_recording();
+        if let Some(recording) = &s.recording {
+            recording.hear(&speech(12.4));
+        }
+    }),
     ("call-ringing", |s| {
         open(s, GROUP);
         s.call_ringing("sample-call", ASTRID, None, false);
@@ -343,6 +350,25 @@ pub const SCENES: &[Scene] = &[
         s.call_sending(crate::calls::Sending::Camera(picture(320, 240, 220.0)));
     }),
 ];
+
+/// Someone speaking, for a voice message: mono at 16 kHz, `secs` long. Syllables of a low voice
+/// swell and fade at uneven strengths, with a breath between phrases. The same every time.
+pub fn speech(secs: f32) -> Vec<i16> {
+    use std::f32::consts::TAU;
+    const RATE: f32 = 16_000.0;
+    (0..(secs * RATE) as usize)
+        .map(|i| {
+            let t = i as f32 / RATE;
+            let syllable = (t * 4.4) as u32;
+            // How strongly each syllable is said, from a hash of its number.
+            let stress = (syllable.wrapping_mul(2_654_435_761) >> 24) as f32 / 255.0;
+            let swell = (t * 4.4 * std::f32::consts::PI).sin().abs();
+            let breath = if t % 3.1 > 2.6 { 0.04 } else { 1.0 };
+            let voice = (t * TAU * 165.0).sin() + 0.5 * (t * TAU * 330.0).sin();
+            (voice * swell * swell * breath * (0.1 + 0.9 * stress * stress) * 9_000.0) as i16
+        })
+        .collect()
+}
 
 /// A linked account with `chat` open and its pictures decoded.
 fn open(s: &mut State, chat: &str) {

@@ -1044,7 +1044,13 @@ fn menu(s: &mut State, id: &str, at: PointerPress, tx: &mut Tx) {
 }
 
 /// A small round control inside the composer: attach, or the close on a strip.
-fn quiet_button(t: &Theme, key: &str, label: &str, glyph: &'static rune::Icon, size: f32) -> El {
+pub(super) fn quiet_button(
+    t: &Theme,
+    key: &str,
+    label: &str,
+    glyph: &'static rune::Icon,
+    size: f32,
+) -> El {
     t.k.interactive(
         row()
             .key(key.to_owned())
@@ -1267,6 +1273,10 @@ fn composer(s: &State, chat: &Chat, t: &Theme) -> El {
     } else {
         send = send.fill(t.hover).disabled(true);
     }
+    // While the field is empty, its place records a voice message instead.
+    if s.draft.text.is_empty() && s.staged.is_empty() && !editing_now {
+        send = super::record::mic(s, t);
+    }
 
     let mut card = col()
         .key("composer")
@@ -1297,11 +1307,13 @@ fn composer(s: &State, chat: &Chat, t: &Theme) -> El {
                 .child(stickers),
         );
     }
-    card = card.child(
-        field_row
+    // While a voice message records, its row stands in for the field.
+    card = card.child(match s.recording_here() {
+        Some(recording) => super::record::recording(recording, t),
+        None => field_row
             .child(col().grow(1.0).min_w(0.0).child(field))
             .child(col().pb(1.0).pl(2.0).child(send)),
-    );
+    });
     let mut area = col()
         .key("composer-area")
         .w_full()

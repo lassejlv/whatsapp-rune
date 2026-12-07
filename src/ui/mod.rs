@@ -6,6 +6,7 @@ mod link;
 mod parts;
 mod picker;
 mod profile;
+mod record;
 mod settings;
 mod sidebar;
 pub mod theme;
