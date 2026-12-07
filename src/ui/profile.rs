@@ -181,6 +181,11 @@ pub fn panel(s: &State, t: &Theme, buttons: bool) -> El {
             );
     }
     body = body.child(actions);
+    if s.profile_of.is_none()
+        && let Some(chat) = s.chats.get(&id)
+    {
+        body = body.child(super::ephemeral::timer_row(s, t, chat));
+    }
 
     body = body.child(field(
         t,

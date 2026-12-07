@@ -10,6 +10,7 @@ use rune_kit::shell::PaneState;
 use serde::{Deserialize, Serialize};
 
 use crate::backend::{Backend, Command};
+use crate::ephemeral::Ephemeral;
 use crate::pictures::Pictures;
 use crate::settings::Settings;
 use crate::store::Store;
@@ -206,6 +207,9 @@ pub struct Message {
     /// user part (see [`crate::mentions`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mentions: Vec<String>,
+    /// How long it stays, and whether it opens only once (see [`crate::ephemeral`]).
+    #[serde(default, skip_serializing_if = "Ephemeral::is_plain")]
+    pub ephemeral: Ephemeral,
 }
 
 /// The parts of a location, a contact card or a poll that its text doesn't carry. The text
@@ -238,6 +242,12 @@ pub enum Detail {
     SecurityCode,
     /// An info line: something changed in a group (see [`crate::groups::Note`]).
     Group(crate::groups::Note),
+    /// An info line: the message's author set the chat's disappearing-messages timer to
+    /// `secs` seconds (0 for off) from `was`.
+    Timer {
+        secs: u32,
+        was: u32,
+    },
 }
 
 /// One shared contact: the name shown and its vCard.
@@ -279,6 +289,9 @@ fn one_line(kind: Kind, text: &str, name: Option<&str>) -> String {
 impl Message {
     /// One line for the chat list.
     pub fn preview(&self) -> String {
+        if self.is_view_once() {
+            return self.once_preview();
+        }
         if self.is_gif() {
             return match self.text.is_empty() {
                 true => "GIF".to_owned(),
@@ -336,6 +349,7 @@ impl Message {
             forwarded: false,
             detail: Some(Box::new(Detail::SecurityCode)),
             mentions: Vec::new(),
+            ephemeral: Ephemeral::default(),
         }
     }
 
@@ -461,6 +475,16 @@ pub enum Update {
     Favorite { kind: Kind, media: Media, at: i64 },
     /// A favourite's file was fetched: a name in the media folder.
     FavoriteFile { identity: String, file: String },
+    /// A chat's disappearing-messages timer, in seconds (0 for off). A `change` someone made
+    /// shows as a quiet line; history and the log's snapshot bring the timer alone.
+    Timer {
+        chat: ChatId,
+        secs: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        change: Option<crate::ephemeral::Change>,
+    },
+    /// A view-once message was opened here: it can't be opened again, and its file is gone.
+    Opened { chat: ChatId, id: String },
     /// A chat's profile picture: a file in the app's avatar folder, or none.
     Avatar {
         id: String,
@@ -612,6 +636,8 @@ pub struct Staged {
     pub h: u32,
     /// Written by this app from the clipboard; removed if unstaged before sending.
     pub temporary: bool,
+    /// A photo or video that goes as view-once.
+    pub view_once: bool,
 }
 
 /// A phone number being looked up to start a chat with.
@@ -642,6 +668,8 @@ pub struct Chat {
     pub pinned: i64,
     /// Kept out of the list, in the archive.
     pub archived: bool,
+    /// The disappearing-messages timer, in seconds; 0 when it is off.
+    pub timer: u32,
 }
 
 impl Chat {
@@ -659,6 +687,7 @@ impl Chat {
             muted: 0,
             pinned: 0,
             archived: false,
+            timer: 0,
         }
     }
 
@@ -687,7 +716,7 @@ impl Chat {
         self.last().map_or(0, |m| m.ts)
     }
 
-    fn insert(&mut self, message: Message) -> bool {
+    pub(crate) fn insert(&mut self, message: Message) -> bool {
         if !self.ids.insert(message.id.clone()) {
             return false;
         }
@@ -705,12 +734,28 @@ impl Chat {
         self.messages.iter().rev().find(|m| m.id == id)
     }
 
-    fn find(&mut self, id: &str) -> Option<&mut Message> {
+    pub(crate) fn find(&mut self, id: &str) -> Option<&mut Message> {
         if !self.ids.contains(id) {
             return None;
         }
         self.revision += 1;
         self.messages.iter_mut().rev().find(|m| m.id == id)
+    }
+
+    /// Takes out the messages `gone` picks; the rest keep their order.
+    pub(crate) fn take_where(&mut self, gone: impl Fn(&Message) -> bool) -> Vec<Message> {
+        if !self.messages.iter().any(&gone) {
+            return Vec::new();
+        }
+        let (out, kept): (Vec<Message>, Vec<Message>) = std::mem::take(&mut self.messages)
+            .into_iter()
+            .partition(&gone);
+        self.messages = kept;
+        for m in &out {
+            self.ids.remove(&m.id);
+        }
+        self.revision += 1;
+        out
     }
 }
 
@@ -880,6 +925,8 @@ pub struct State {
     pub earlier: Option<ChatId>,
     /// A file is being dragged over the conversation.
     pub dropping: bool,
+    /// The view-once viewer, and which groups' timers this account may change.
+    pub ephemeral: crate::ephemeral::Window,
     /// Messages to notify about, until [`State::apply_all`] hands them to the system.
     notes: Vec<Note>,
     /// What was handed over, kept where a test can read it.
@@ -964,6 +1011,7 @@ impl State {
             playing: None,
             earlier: None,
             dropping: false,
+            ephemeral: Default::default(),
             next_local: 0,
             receipts: VecDeque::new(),
         }
@@ -1075,7 +1123,7 @@ impl State {
         self.apply_all([update]);
     }
 
-    fn chat(&mut self, id: &str) -> &mut Chat {
+    pub(crate) fn chat(&mut self, id: &str) -> &mut Chat {
         self.chats
             .entry(id.to_owned())
             .or_insert_with(|| Chat::new(id.to_owned()))
@@ -1368,6 +1416,8 @@ impl State {
                 self.refresh_picture(&chat, &id);
             }
             Update::Alias { from, to } => self.alias(from, to),
+            Update::Timer { chat, secs, change } => self.fold_timer(chat, secs, change),
+            Update::Opened { chat, id } => self.fold_opened(chat, id),
             Update::Favorite { kind, media, at } => self.fold_favorite(kind, media, at),
             Update::FavoriteFile { identity, file } => {
                 self.fetching_favorites.remove(&identity);
@@ -1512,6 +1562,9 @@ impl State {
             if chat.pinned == 0 {
                 chat.pinned = old.pinned;
             }
+            if chat.timer == 0 {
+                chat.timer = old.timer;
+            }
             // A pinned chat isn't archived; otherwise either address being archived is.
             chat.archived = chat.pinned == 0 && (chat.archived || old.archived);
             chat.revision += 1;
@@ -1629,6 +1682,11 @@ impl State {
                 format!("Your security code with {} changed", self.chat_name(chat))
             }
             Some(Detail::Group(note)) => self.note_words(note),
+            Some(Detail::Timer { secs, was }) => crate::ephemeral::change_words(
+                &self.author(m.from_me, m.sender.as_deref(), chat),
+                *secs,
+                *was,
+            ),
             _ => m.kind.label().to_owned(),
         }
     }
@@ -1923,6 +1981,7 @@ impl State {
             quote,
             ..Message::default()
         };
+        let message = self.timed(chat, message);
         self.apply(Update::Message {
             chat: chat.to_owned(),
             message: message.clone(),
@@ -1949,7 +2008,7 @@ impl State {
             from_me: m.from_me,
             sender: m.sender.clone(),
             kind: m.kind,
-            text: if m.text.is_empty() {
+            text: if m.text.is_empty() || m.is_view_once() {
                 name.unwrap_or_default()
             } else {
                 m.text.clone()
@@ -1981,8 +2040,9 @@ impl State {
         let mut caption = Some(text);
         let mut outgoing = Vec::new();
         for file in staged {
-            // Photos, videos and documents carry a caption; sound doesn't.
-            let text = if file.kind == Kind::Audio {
+            // Photos, videos and documents carry a caption; sound doesn't, and a view-once
+            // file leaves it to the next one.
+            let text = if file.kind == Kind::Audio || file.view_once {
                 String::new()
             } else {
                 caption.take().unwrap_or_default()
@@ -2003,6 +2063,10 @@ impl State {
                     ..Media::default()
                 }),
                 quote: quote.take(),
+                ephemeral: Ephemeral {
+                    once: file.view_once.then_some(crate::ephemeral::Once::Waiting),
+                    ..Ephemeral::default()
+                },
                 ..Message::default()
             });
         }
@@ -2024,6 +2088,7 @@ impl State {
         }
         self.draft.clear();
         for message in outgoing {
+            let message = self.timed(&chat, message);
             self.apply(Update::Message {
                 chat: chat.clone(),
                 message: message.clone(),
@@ -2114,7 +2179,7 @@ impl State {
 
     /// Whether a message can be passed on to another chat: text, or a file that is here.
     pub fn can_forward(&self, m: &Message) -> bool {
-        if matches!(m.status, Status::Pending | Status::Failed) {
+        if matches!(m.status, Status::Pending | Status::Failed) || m.is_view_once() {
             return false;
         }
         match (m.kind, m.detail.as_deref()) {
@@ -2200,6 +2265,7 @@ impl State {
             forwarded: kind != Kind::Poll,
             ..Message::default()
         };
+        let message = self.timed(to, message);
         self.apply(Update::Message {
             chat: to.to_owned(),
             message: message.clone(),
@@ -2322,6 +2388,7 @@ impl State {
                 w: 0,
                 h: 0,
                 temporary: false,
+                view_once: false,
             });
         }
         self.draft.focused = true;
@@ -2367,6 +2434,7 @@ impl State {
             w,
             h,
             temporary: true,
+            view_once: false,
         });
         self.draft.focused = true;
         true
@@ -2531,7 +2599,8 @@ impl State {
         self.refresh_picture(chat, id);
         let auto = self.settings.auto_download
             && self.message_in(chat, id).is_some_and(|m| {
-                matches!(m.kind, Kind::Photo | Kind::Sticker | Kind::Voice) || m.is_gif()
+                (matches!(m.kind, Kind::Photo | Kind::Sticker | Kind::Voice) || m.is_gif())
+                    && !m.is_view_once()
             });
         if auto {
             self.fetch(chat, id);
@@ -2559,6 +2628,13 @@ impl State {
         let Some(chat) = self.selected.clone() else {
             return;
         };
+        // A view-once message opens once, in the viewer, never in another app.
+        if self
+            .message_in(&chat, id)
+            .is_some_and(Message::is_view_once)
+        {
+            return self.open_once(id);
+        }
         let Some(m) = self.message_in(&chat, id) else {
             return;
         };
@@ -2750,6 +2826,13 @@ impl State {
                     archived: true,
                 });
             }
+            if chat.timer != 0 {
+                out.push(Update::Timer {
+                    chat: chat.id.clone(),
+                    secs: chat.timer,
+                    change: None,
+                });
+            }
         }
         out
     }
@@ -2812,6 +2895,7 @@ impl State {
     /// What a relaunch finds: nothing is still on its way out.
     pub fn restore(&mut self, updates: Vec<Update>) {
         self.apply_all(updates);
+        self.settle_ephemeral();
         for message in self.chats.values_mut().flat_map(|c| c.messages.iter_mut()) {
             if message.status == Status::Pending {
                 message.status = Status::Failed;
@@ -2868,6 +2952,8 @@ impl State {
         self.opening = None;
         self.playing = None;
         self.earlier = None;
+        self.close_view_once();
+        self.ephemeral = Default::default();
         self.receipts.clear();
         self.me = None;
         self.selected = None;

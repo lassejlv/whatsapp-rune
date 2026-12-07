@@ -68,6 +68,8 @@ icons! {
     CAMERA = "wa-camera", r#"<path d="M3 17V9A2 2 0 0 1 5 7H6.46A1 1 0 0 0 7.3 6.55L8.55 4.67A1.5 1.5 0 0 1 9.8 4H14.2A1.5 1.5 0 0 1 15.45 4.67L16.7 6.55A1 1 0 0 0 17.54 7H19A2 2 0 0 1 21 9V17A3 3 0 0 1 18 20H6A3 3 0 0 1 3 17Z"/><circle cx="12" cy="12" r="3"/>"#;
     TRASH = "wa-trash", r#"<path d="M4 6H20"/><path d="M9 6V5a2 2 0 0 1 2-2h2a2 2 0 0 1 2 2v1"/><path d="M6 6v11a3 3 0 0 0 3 3h6a3 3 0 0 0 3-3V6"/>"#;
     STORY = "wa-story", r#"<path d="M14.33 3.31A9 9 0 0 1 20.69 9.67"/><path d="M20.69 14.33A9 9 0 0 1 14.33 20.69"/><path d="M9.67 20.69A9 9 0 0 1 3.31 14.33"/><path d="M3.31 9.67A9 9 0 0 1 9.67 3.31"/><circle cx="12" cy="12" r="5"/>"#;
+    TIMER = "wa-timer", r#"<circle cx="12" cy="14" r="7"/><path d="M10 3H14"/><path d="M12 3V7"/><path d="M12 14L14.5 11.5"/>"#;
+    ONCE = "wa-once", r#"<circle cx="12" cy="12" r="9"/><path d="M10 9L12 7V17"/>"#;
 }
 
 solid_icons! {

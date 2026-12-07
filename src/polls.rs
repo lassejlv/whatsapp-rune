@@ -531,6 +531,9 @@ impl State {
             })),
             ..Message::default()
         };
+        // In a chat whose messages disappear, so does this one, here at least: the poll goes
+        // out through the library without a timer of its own.
+        let message = self.timed(&chat, message);
         self.close_poll_form();
         self.apply(Update::Message {
             chat: chat.clone(),

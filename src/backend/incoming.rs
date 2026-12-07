@@ -73,6 +73,7 @@ impl Session {
                 super::polls::keep_key(&mut detail, message, &source.sender);
                 self.want(chat.clone(), false);
                 let mentions = self.mentions(message, &mut text).await;
+                let ephemeral = super::ephemeral::of(message, kind, media.as_ref());
                 Update::Message {
                     chat,
                     message: Message {
@@ -95,6 +96,7 @@ impl Session {
                         forwarded: forwarded(message),
                         detail,
                         mentions,
+                        ephemeral,
                     },
                 }
             }
@@ -127,6 +129,16 @@ impl Session {
                 self.vote_came(chat, sender, info, ballot);
                 return;
             }
+            Content::Timer { secs } => Update::Timer {
+                chat,
+                secs,
+                change: Some(crate::ephemeral::Change {
+                    id: info.id.to_string(),
+                    from_me,
+                    sender: sender.filter(|_| group),
+                    ts: info.timestamp.as_secs(),
+                }),
+            },
         });
     }
 
