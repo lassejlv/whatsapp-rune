@@ -1,9 +1,10 @@
 //! The call bar: one quiet card at the top of the conversation while a call rings, goes, or
 //! has just ended: who it is with, one line of where it stands, and its round buttons. With
-//! video, the pictures sit under it: the other person large with this side's camera in a corner,
-//! or in a group, a picture for each person sending one.
+//! video, the pictures sit under it: the other person large with this side's camera or screen in
+//! a corner; or in a group, a picture for each person sending one, and a shared screen large
+//! above them.
 
-use rune::{Color, El, SurfaceFit, col, icon, row, text};
+use rune::{Color, El, ScrollSpec, SurfaceFit, Tx, col, icon, row, text};
 
 use super::parts::{self, avatar};
 use super::theme::Theme;
@@ -12,12 +13,12 @@ use crate::model::{self, State};
 
 /// The pictures' height with one person: room for a face, the conversation still under it.
 const STAGE: f32 = 340.0;
-/// A group's pictures, each.
-const TILE: (f32, f32) = (220.0, 165.0);
 /// This side's camera in the corner, with one person.
 const CORNER: (f32, f32) = (144.0, 108.0);
-/// How many pictures a group call shows at once.
-const MOST_TILES: usize = 6;
+/// The gap between a group's pictures.
+const GAP: f32 = 8.0;
+/// A group's pictures, each, beside a shared screen: a row of small ones.
+const BESIDE_SCREEN: (f32, f32) = (132.0, 99.0);
 
 pub fn bar(s: &State, t: &Theme) -> Option<El> {
     let call = s.call.as_ref()?;
@@ -51,9 +52,7 @@ fn chat_name(s: &State, id: &str) -> String {
 /// Who sends a group picture, by name: the address it came from, without its device, and the
 /// phone number a hidden address stands for.
 fn sender_name(s: &State, who: &str) -> String {
-    let (user, server) = who.split_once('@').unwrap_or((who, ""));
-    let user = user.split(':').next().unwrap_or(user);
-    let id = format!("{user}@{server}");
+    let id = crate::calls::bare(who);
     let id = s.aliases.get(&id).cloned().unwrap_or(id);
     s.person(&id)
 }
@@ -84,6 +83,11 @@ fn line(s: &State, call: &Call) -> String {
     }
     if call.muted {
         words.push_str(", muted");
+    }
+    if call.sharing {
+        words.push_str(", sharing your screen");
+    } else if let Some(who) = call.shared_by.as_deref().filter(|_| call.group()) {
+        words.push_str(&format!(", {} is sharing", sender_name(s, who)));
     }
     if call.video_asked {
         words.push_str(", asks to turn on video");
@@ -142,7 +146,11 @@ fn card(s: &State, t: &Theme, call: &Call, name: &str) -> El {
                         t,
                         "call-mute",
                         if muted { "Unmute" } else { "Mute" },
-                        Look::Mute(muted),
+                        if muted {
+                            Look::On(&parts::MIC_OFF)
+                        } else {
+                            Look::Quiet(&parts::MIC)
+                        },
                     )
                     .checked(muted)
                     .on_press(|s: &mut State| s.toggle_mute()),
@@ -160,11 +168,13 @@ fn card(s: &State, t: &Theme, call: &Call, name: &str) -> El {
                     )
                     .checked(camera)
                     .on_press(|s: &mut State| s.toggle_camera()),
-                )
-                .child(
-                    round(t, "call-end", "End call", Look::End)
-                        .on_press(|s: &mut State| s.hang_up()),
                 );
+            if s.can_share_screen() {
+                buttons = buttons.child(share_button(t, call.sharing));
+            }
+            buttons = buttons.child(
+                round(t, "call-end", "End call", Look::End).on_press(|s: &mut State| s.hang_up()),
+            );
         }
         Phase::Ended(_) => {}
     }
@@ -214,8 +224,8 @@ fn screen() -> Color {
     rune::color::hex("#0C0C0C").expect("a valid hex colour")
 }
 
-/// With one person: their picture large, or their avatar while they send none, and this side's
-/// camera in the corner.
+/// With one person: their picture large, or their avatar while they send none, and what this
+/// side sends in the corner.
 fn stage(s: &State, t: &Theme, call: &Call, name: &str) -> El {
     let mut stage = row()
         .key("call-stage")
@@ -262,72 +272,181 @@ fn stage(s: &State, t: &Theme, call: &Call, name: &str) -> El {
                 .clip_rounded(10.0)
                 .border(1.0, Color::WHITE.alpha(0.18))
                 .fill(screen())
-                .pixels_fit(preview, SurfaceFit::Fill)
+                .pixels_fit(preview, own_fit(call))
                 .a11y_hidden(),
         );
     }
     stage
 }
 
-/// In a group: a picture for each person sending one, and this side's, each named.
+/// How this side's picture fills its frame: a camera's fills it, a screen's shows whole.
+fn own_fit(call: &Call) -> SurfaceFit {
+    if call.sharing {
+        SurfaceFit::Fit
+    } else {
+        SurfaceFit::Fill
+    }
+}
+
+/// How big each of a group's pictures is, and how many rows show before the rest scroll:
+/// smaller as more people send one, so a dozen still fit at once.
+fn tile_size(count: usize) -> ((f32, f32), f32) {
+    match count {
+        0..=2 => ((280.0, 210.0), 1.0),
+        3..=4 => ((220.0, 165.0), 2.0),
+        5..=9 => ((168.0, 126.0), 2.0),
+        _ => ((112.0, 84.0), 3.0),
+    }
+}
+
+/// In a group: a picture for each person sending one, and this side's, each named; a shared
+/// screen large above them. However many there are, all of them are there: past a few rows (one
+/// under a screen) the pictures scroll.
 fn tiles(s: &State, t: &Theme, call: &Call) -> El {
-    let mut grid = row()
-        .key("call-tiles")
-        .role("list")
-        .label("Pictures")
-        .w_full()
-        .gap(8.0)
-        .flex_wrap()
-        .justify_center();
-    let mut shown = 0;
+    let mut shared = None;
+    let mut small: Vec<(String, String, &rune::Pixels, SurfaceFit)> = Vec::new();
     if let Some(preview) = &call.preview {
-        grid = grid.child(tile(t, "tile-you", "You", preview));
-        shown += 1;
+        let name = if call.sharing { "Your screen" } else { "You" };
+        small.push(("tile-you".into(), name.into(), preview, own_fit(call)));
     }
     for (who, pixels) in &call.pictures {
-        if shown == MOST_TILES {
-            break;
-        }
         let name = who
             .as_deref()
             .map_or_else(|| "Someone".to_owned(), |w| sender_name(s, w));
+        if shared.is_none() && call.shares_screen(who.as_deref()) {
+            shared = Some(shared_screen(t, &name, pixels));
+            continue;
+        }
         let key = format!("tile-{}", who.as_deref().unwrap_or("peer"));
-        grid = grid.child(tile(t, &key, &name, pixels));
-        shown += 1;
+        small.push((key, name, pixels, SurfaceFit::Fill));
     }
-    grid
+    let ((w, h), rows) = match shared {
+        Some(_) => (BESIDE_SCREEN, 1.0),
+        None => tile_size(small.len()),
+    };
+    let mut grid = row()
+        .key("call-tiles")
+        .role("list")
+        .label(format!("Pictures, {}", small.len()))
+        .w_full()
+        .gap(GAP)
+        .flex_wrap()
+        .justify_center();
+    for (key, name, pixels, fit) in &small {
+        grid = grid.child(tile(t, key, name, pixels, *fit, (w, h)));
+    }
+    let mut pictures = col().key("call-pictures").w_full().gap(GAP);
+    if let Some(shared) = shared {
+        pictures = pictures.child(shared);
+    }
+    if !small.is_empty() {
+        pictures = pictures.child(
+            col()
+                .key("call-tiles-scroll")
+                .w_full()
+                .max_h(rows * h + (rows - 1.0) * GAP)
+                .scroll(ScrollSpec::default())
+                .scroll_edge_fade(8.0)
+                .child(grid),
+        );
+    }
+    pictures
 }
 
-fn tile(t: &Theme, key: &str, name: &str, pixels: &rune::Pixels) -> El {
+/// Someone's shared screen, large and whole, with their name on it.
+fn shared_screen(t: &Theme, name: &str, pixels: &rune::Pixels) -> El {
+    let label = format!("{name}'s screen");
+    row()
+        .key("call-shared-screen")
+        .role("img")
+        .label(label.clone())
+        .w_full()
+        .h(STAGE)
+        .radius(16.0)
+        .clip_rounded(16.0)
+        .fill(screen())
+        .child(
+            row()
+                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                .pixels_fit(pixels, SurfaceFit::Fit),
+        )
+        .child(name_tag(t, &label))
+}
+
+fn tile(
+    t: &Theme,
+    key: &str,
+    name: &str,
+    pixels: &rune::Pixels,
+    fit: SurfaceFit,
+    (w, h): (f32, f32),
+) -> El {
     row()
         .key(key.to_owned())
         .role("listitem")
         .label(name.to_owned())
-        .size(TILE.0, TILE.1)
+        .size(w, h)
         .radius(12.0)
         .clip_rounded(12.0)
         .fill(screen())
         .child(
             row()
                 .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-                .pixels_fit(pixels, SurfaceFit::Fill),
+                .pixels_fit(pixels, fit),
         )
+        .child(name_tag(t, name))
+}
+
+/// A name on a picture, in its lower corner.
+fn name_tag(t: &Theme, name: &str) -> El {
+    row()
+        .pin(Some(8.0), None, None, Some(8.0))
+        .h(20.0)
+        .px(8.0)
+        .radius(10.0)
+        .center()
+        .fill(Color::BLACK.alpha(0.5))
+        .a11y_hidden()
         .child(
-            row()
-                .pin(Some(8.0), None, None, Some(8.0))
-                .h(20.0)
-                .px(8.0)
-                .radius(10.0)
-                .center()
-                .fill(Color::BLACK.alpha(0.5))
-                .a11y_hidden()
-                .child(
-                    text(name.to_owned())
-                        .font(t.font(11.0, 500.0))
-                        .color(Color::WHITE.alpha(0.92))
-                        .truncate(),
-                ),
+            text(name.to_owned())
+                .font(t.font(11.0, 500.0))
+                .color(Color::WHITE.alpha(0.92))
+                .truncate(),
         )
+}
+
+/// Shares the screen, asking which one when there are several; or stops sharing it.
+fn share_button(t: &Theme, sharing: bool) -> El {
+    let (label, look) = if sharing {
+        ("Stop sharing your screen", Look::On(&parts::SCREEN_SHARE))
+    } else {
+        ("Share your screen", Look::Quiet(&parts::SCREEN_SHARE))
+    };
+    round(t, "call-share", label, look)
+        .checked(sharing)
+        .on_press_tx(|s: &mut State, tx: &mut Tx| {
+            if s.call.as_ref().is_some_and(|c| c.sharing) {
+                return s.stop_sharing();
+            }
+            let screens = s.screens_to_share();
+            if screens.len() < 2 {
+                return s.share_screen(None);
+            }
+            let items: Vec<(String, String)> = screens
+                .into_iter()
+                .map(|(id, name)| (id.to_string(), name))
+                .collect();
+            let choices: Vec<(&str, &str)> = items
+                .iter()
+                .map(|(id, name)| (id.as_str(), name.as_str()))
+                .collect();
+            let menu = rune::PopupMenu::picker(choices, "");
+            tx.popup_menu(menu, "call-share", |s: &mut State, picked, _| {
+                if let Some(id) = picked.and_then(|p| p.parse().ok()) {
+                    s.share_screen(Some(id));
+                }
+            });
+        })
 }
 
 #[derive(Clone, Copy)]
@@ -338,8 +457,8 @@ enum Look {
     Quiet(&'static rune::Icon),
     /// Hanging up or declining: the one red in the app, because it ends something.
     End,
-    /// On or off.
-    Mute(bool),
+    /// A control that is on: muted, or sharing the screen. The colours turn round.
+    On(&'static rune::Icon),
 }
 
 /// The red of ending a call: the same in both appearances, deep enough for a white glyph.
@@ -361,8 +480,7 @@ fn round(t: &Theme, key: &str, label: &str, look: Look) -> El {
             // The receiver put down.
             std::f32::consts::FRAC_PI_4 * 3.0,
         ),
-        Look::Mute(true) => (&parts::MIC_OFF, t.text, t.text, t.frame, 0.0),
-        Look::Mute(false) => (&parts::MIC, t.raised, t.edge, t.text, 0.0),
+        Look::On(glyph) => (glyph, t.text, t.text, t.frame, 0.0),
     };
     t.k.interactive(
         row()

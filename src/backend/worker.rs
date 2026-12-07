@@ -271,7 +271,7 @@ pub(super) async fn carry_out(
             | Command::AnswerCall { .. }
             | Command::DeclineCall { .. }
             | Command::HangUp
-            | Command::Camera { .. }
+            | Command::Video { .. }
             | Command::MuteCall { .. }
             | Command::Typing { .. }
             | Command::Find { .. }

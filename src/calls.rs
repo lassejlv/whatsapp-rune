@@ -32,6 +32,22 @@ pub enum Ended {
     Failed(String),
 }
 
+/// What this side's video sends, as the window asks for it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Feed {
+    Off,
+    Camera,
+    /// A screen, by its id; `None` for the main one.
+    Screen(Option<u32>),
+}
+
+/// What this side's video sends, as the connection reports it, with what it shows of it.
+pub enum Sending {
+    Nothing,
+    Camera(rune::Pixels),
+    Screen(rune::Pixels),
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Phase {
     /// An offer ringing here, waiting to be answered.
@@ -59,12 +75,18 @@ pub struct Call {
     pub muted: bool,
     /// This side's camera is on.
     pub camera: bool,
-    /// What this side's camera sends, as a mirror shows it.
+    /// This side shares its screen.
+    pub sharing: bool,
+    /// The camera was on when sharing began: it comes back when sharing ends.
+    resume_camera: bool,
+    /// What this side sends: its camera, as a mirror shows it, or its screen.
     pub preview: Option<rune::Pixels>,
     /// The other side's pictures: by who sends each in a group, `None` with one person.
     pub pictures: Vec<(Option<String>, rune::Pixels)>,
     /// Who is in a group call, and where each stands ("connected", "ringing", …).
     pub people: Vec<(String, String)>,
+    /// Who shares their screen in a group call: their address, without its device.
+    pub shared_by: Option<String>,
     /// The other side asks to turn video on.
     pub video_asked: bool,
     /// Why the camera didn't turn on, said in the bar until something else happens.
@@ -90,9 +112,12 @@ impl Call {
             phase,
             muted: false,
             camera: false,
+            sharing: false,
+            resume_camera: false,
             preview: None,
             pictures: Vec::new(),
             people: Vec::new(),
+            shared_by: None,
             video_asked: false,
             notice: None,
             secs: 0,
@@ -117,6 +142,11 @@ impl Call {
     /// There are pictures to show: this side's camera, or someone else's.
     pub fn has_pictures(&self) -> bool {
         !self.ended() && (self.preview.is_some() || !self.pictures.is_empty())
+    }
+
+    /// Whether `who`, as a picture names its sender, is the one sharing their screen.
+    pub fn shares_screen(&self, who: Option<&str>) -> bool {
+        who.is_some_and(|who| self.shared_by.as_deref() == Some(bare(who).as_str()))
     }
 
     /// How many people are connected in a group call, this side included.
@@ -217,35 +247,115 @@ impl State {
     }
 
     /// Turns this side's camera on, or off. On also says yes when the other side asked for
-    /// video, and turns a voice call into a video call.
+    /// video, turns a voice call into a video call, and stops sharing the screen.
     pub fn toggle_camera(&mut self) {
         let Some(call) = self.call.as_mut().filter(|c| !c.ended() && !c.ringing()) else {
             return;
         };
-        call.camera = !call.camera;
         call.video_asked = false;
         call.notice = None;
-        let on = call.camera;
-        if !on {
-            call.preview = None;
-        }
-        self.send(Command::Camera { on });
-    }
-
-    /// What this side's camera sends, or (None) that it is off.
-    pub fn call_preview(&mut self, preview: Option<rune::Pixels>) {
-        if let Some(call) = self.call.as_mut().filter(|c| !c.ended()) {
-            call.camera = preview.is_some();
-            call.preview = preview;
-        }
-    }
-
-    /// The camera didn't turn on, and why.
-    pub fn call_camera_failed(&mut self, why: &str) {
-        if let Some(call) = self.call.as_mut().filter(|c| !c.ended()) {
+        let feed = if call.camera {
             call.camera = false;
             call.preview = None;
-            call.notice = Some(format!("Camera: {why}"));
+            Feed::Off
+        } else {
+            call.camera = true;
+            call.sharing = false;
+            Feed::Camera
+        };
+        self.send(Command::Video { feed });
+    }
+
+    /// Whether this side can share its screen now: in a call that is going, on a computer whose
+    /// screen this app can read.
+    pub fn can_share_screen(&self) -> bool {
+        cfg!(any(target_os = "macos", target_os = "windows"))
+            && self
+                .call
+                .as_ref()
+                .is_some_and(|c| !c.ended() && !c.ringing())
+    }
+
+    /// The screens there are to share, the main one first. None in tests and rendered scenes.
+    pub fn screens_to_share(&self) -> Vec<(u32, String)> {
+        if self.is_testing() {
+            return Vec::new();
+        }
+        crate::backend::video::screens()
+    }
+
+    /// Shares a screen (`None`: the main one) in place of the camera, which comes back after.
+    pub fn share_screen(&mut self, screen: Option<u32>) {
+        if !self.can_share_screen() {
+            return;
+        }
+        let Some(call) = self.call.as_mut() else {
+            return;
+        };
+        if !call.sharing {
+            call.resume_camera = call.camera;
+        }
+        call.camera = false;
+        call.sharing = true;
+        call.video_asked = false;
+        call.notice = None;
+        self.send(Command::Video {
+            feed: Feed::Screen(screen),
+        });
+    }
+
+    /// Stops sharing the screen: the camera comes back if it was on before.
+    pub fn stop_sharing(&mut self) {
+        let Some(call) = self.call.as_mut().filter(|c| c.sharing && !c.ended()) else {
+            return;
+        };
+        call.sharing = false;
+        call.notice = None;
+        call.camera = call.resume_camera;
+        let feed = if call.camera {
+            Feed::Camera
+        } else {
+            call.preview = None;
+            Feed::Off
+        };
+        self.send(Command::Video { feed });
+    }
+
+    /// What this side's video sends now, as the connection says.
+    pub fn call_sending(&mut self, sending: Sending) {
+        let Some(call) = self.call.as_mut().filter(|c| !c.ended()) else {
+            return;
+        };
+        let (camera, sharing, preview) = match sending {
+            Sending::Nothing => (false, false, None),
+            Sending::Camera(preview) => (true, false, Some(preview)),
+            Sending::Screen(preview) => (false, true, Some(preview)),
+        };
+        if camera || sharing {
+            call.video_asked = false;
+        }
+        (call.camera, call.sharing, call.preview) = (camera, sharing, preview);
+    }
+
+    /// The camera, or the screen, didn't turn on, and why: said in the bar until something
+    /// else happens.
+    pub fn call_video_failed(&mut self, screen: bool, why: &str) {
+        if let Some(call) = self.call.as_mut().filter(|c| !c.ended()) {
+            let what = if screen { "Screen" } else { "Camera" };
+            call.notice = Some(format!("{what}: {why}"));
+        }
+    }
+
+    /// Someone in a group call started sharing their screen, or stopped.
+    pub fn call_screen_shared(&mut self, who: &str, on: bool) {
+        let Some(call) = self.call.as_mut().filter(|c| !c.ended()) else {
+            return;
+        };
+        let who = bare(who);
+        if on {
+            call.shared_by = Some(who);
+        } else if call.shared_by.as_deref() == Some(who.as_str()) {
+            call.shared_by = None;
         }
     }
 
@@ -380,6 +490,8 @@ impl State {
             call.preview = None;
             call.pictures.clear();
             call.camera = false;
+            call.sharing = false;
+            call.shared_by = None;
         }
         if let Some(line) = line {
             let missed = matches!(ended, Ended::Missed) && !outgoing;
@@ -529,6 +641,17 @@ impl State {
         player.set_looping(true);
         player.play();
         Some(player)
+    }
+}
+
+/// An address without its device: `4512345678:3@s.whatsapp.net` → `4512345678@s.whatsapp.net`.
+pub fn bare(who: &str) -> String {
+    let (user, server) = who.split_once('@').unwrap_or((who, ""));
+    let user = user.split(':').next().unwrap_or(user);
+    if server.is_empty() {
+        user.to_owned()
+    } else {
+        format!("{user}@{server}")
     }
 }
 
@@ -773,7 +896,7 @@ mod tests {
         assert!(rt.state.call.as_ref().is_some_and(|c| c.camera && c.video));
         rt.update(|s, _| {
             s.call_connected("v1");
-            s.call_preview(Some(rune::Pixels::new()));
+            s.call_sending(Sending::Camera(rune::Pixels::new()));
             s.call_picture(None, rune::Pixels::new());
             // Pictures from the same sender replace the ones before.
             s.call_picture(None, rune::Pixels::new());
@@ -829,6 +952,81 @@ mod tests {
             rt.state.chats[GROUP].last().unwrap().text,
             "Group voice call, 0:00"
         );
+    }
+
+    #[test]
+    fn sharing_the_screen_takes_the_cameras_place_and_gives_it_back() {
+        let mut rt = rune::Runtime::new(
+            linked(),
+            crate::ui::view,
+            crate::SIZE,
+            rune::Env::new(true, 2.0),
+        );
+        rt.update(|s, _| {
+            s.select(ASTRID);
+            s.start_call(ASTRID, true);
+            s.call_placed("s1");
+            s.call_connected("s1");
+            s.call_sending(Sending::Camera(rune::Pixels::new()));
+        });
+        // The share button shares the main screen: the only one there is in a test.
+        if cfg!(any(target_os = "macos", target_os = "windows")) {
+            rt.try_click("call-share").expect("the share button");
+        } else {
+            rt.update(|s, _| s.share_screen(None));
+        }
+        let call = rt.state.call.as_ref().unwrap();
+        assert!(
+            call.sharing && !call.camera,
+            "the screen replaces the camera"
+        );
+        rt.update(|s, _| s.call_sending(Sending::Screen(rune::Pixels::new())));
+        // Stopping gives the camera back, as it was before.
+        rt.update(|s, _| s.stop_sharing());
+        let call = rt.state.call.as_ref().unwrap();
+        assert!(!call.sharing && call.camera);
+        // With the camera off before, stopping leaves nothing on.
+        rt.update(|s, _| {
+            s.toggle_camera();
+            s.share_screen(None);
+            s.stop_sharing();
+        });
+        let call = rt.state.call.as_ref().unwrap();
+        assert!(!call.sharing && !call.camera && call.preview.is_none());
+        // Turning the camera on while sharing stops sharing.
+        rt.update(|s, _| {
+            s.share_screen(None);
+            s.toggle_camera();
+        });
+        let call = rt.state.call.as_ref().unwrap();
+        assert!(!call.sharing && call.camera);
+        // A screen that can't be read says why, and what was sent before stays.
+        rt.update(|s, _| {
+            s.call_video_failed(true, "not allowed");
+            s.call_sending(Sending::Camera(rune::Pixels::new()));
+        });
+        let call = rt.state.call.as_ref().unwrap();
+        assert_eq!(call.notice.as_deref(), Some("Screen: not allowed"));
+        assert!(call.camera && !call.sharing);
+    }
+
+    #[test]
+    fn a_group_shows_whose_screen_is_shared_whatever_device_it_comes_from() {
+        use crate::sample::MADS;
+        let mut state = linked();
+        state.call_ringing("g2", MADS, Some(GROUP), true);
+        state.answer_call(false);
+        state.call_connected("g2");
+        state.call_screen_shared(MADS, true);
+        let call = state.call.as_ref().unwrap();
+        let from_device = MADS.replace('@', ":4@");
+        assert!(call.shares_screen(Some(&from_device)));
+        assert!(!call.shares_screen(Some(ASTRID)) && !call.shares_screen(None));
+        // Someone else stopping changes nothing; Mads stopping does.
+        state.call_screen_shared(ASTRID, false);
+        assert!(state.call.as_ref().unwrap().shared_by.is_some());
+        state.call_screen_shared(&from_device, false);
+        assert!(state.call.as_ref().unwrap().shared_by.is_none());
     }
 
     #[test]

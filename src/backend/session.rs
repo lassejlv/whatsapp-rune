@@ -104,9 +104,9 @@ impl Session {
                 self.shared
                     .spawn(calls::answer(client, handle, shared, id, audio, video));
             }
-            Command::Camera { on } => {
+            Command::Video { feed } => {
                 let shared = self.shared.clone();
-                self.shared.spawn(calls::set_camera(handle, shared, on));
+                self.shared.spawn(calls::set_video(handle, shared, feed));
             }
             Command::DeclineCall { id } => {
                 let shared = self.shared.clone();

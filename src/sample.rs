@@ -270,7 +270,7 @@ pub const SCENES: &[Scene] = &[
         s.call_placed("sample-call");
         s.call_connected("sample-call");
         s.call_picture(None, picture(640, 480, 35.0));
-        s.call_preview(Some(picture(320, 240, 220.0)));
+        s.call_sending(crate::calls::Sending::Camera(picture(320, 240, 220.0)));
     }),
     ("group-ringing", |s| {
         open(s, ASTRID);
@@ -288,7 +288,59 @@ pub const SCENES: &[Scene] = &[
         ]);
         s.call_picture(Some(MADS.to_string()), picture(480, 360, 35.0));
         s.call_picture(Some(FREJA.to_string()), picture(480, 360, 150.0));
-        s.call_preview(Some(picture(320, 240, 220.0)));
+        s.call_sending(crate::calls::Sending::Camera(picture(320, 240, 220.0)));
+    }),
+    ("screen-share", |s| {
+        open(s, ASTRID);
+        s.start_call(ASTRID, true);
+        s.call_placed("sample-call");
+        s.call_connected("sample-call");
+        s.call_picture(None, picture(640, 480, 35.0));
+        s.call_sending(crate::calls::Sending::Screen(desktop(480, 300)));
+    }),
+    ("group-screen", |s| {
+        open(s, GROUP);
+        s.start_call(GROUP, true);
+        s.call_placed("sample-call");
+        s.call_connected("sample-call");
+        s.call_people(vec![
+            (MADS.into(), "connected".into()),
+            (FREJA.into(), "connected".into()),
+        ]);
+        s.call_picture(Some(MADS.to_string()), picture(480, 360, 35.0));
+        s.call_picture(Some(FREJA.replace('@', ":2@")), desktop(1152, 720));
+        s.call_screen_shared(FREJA, true);
+        s.call_sending(crate::calls::Sending::Camera(picture(320, 240, 220.0)));
+    }),
+    ("big-group", |s| {
+        open(s, GROUP);
+        s.start_call(GROUP, true);
+        s.call_placed("sample-call");
+        s.call_connected("sample-call");
+        let people = [
+            MADS,
+            FREJA,
+            SOREN,
+            ASTRID,
+            MOR,
+            JORGEN,
+            BJORK,
+            LONG,
+            UNSAVED,
+            "4529990011@s.whatsapp.net",
+            "4529990022@s.whatsapp.net",
+            "4529990033@s.whatsapp.net",
+        ];
+        s.call_people(
+            people
+                .iter()
+                .map(|p| (p.to_string(), "connected".into()))
+                .collect(),
+        );
+        for (i, who) in people.iter().enumerate() {
+            s.call_picture(Some(who.to_string()), picture(320, 240, i as f32 * 30.0));
+        }
+        s.call_sending(crate::calls::Sending::Camera(picture(320, 240, 220.0)));
     }),
 ];
 
@@ -761,6 +813,38 @@ pub fn sample_devices(s: &mut State) {
 
 /// A stand-in for someone's camera: a soft wall in `hue` and a head and shoulders in front of
 /// it. Drawn, so scenes need no camera.
+/// A stand-in shared screen: a desktop with one window of text on it.
+fn desktop(w: u32, h: u32) -> rune::Pixels {
+    let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+    for y in 0..h {
+        for x in 0..w {
+            let (fx, fy) = (x as f32 / w as f32, y as f32 / h as f32);
+            let window = (0.12..0.88).contains(&fx) && (0.1..0.9).contains(&fy);
+            let bar = window && fy < 0.17;
+            // Lines of text: every other band of the window, ragged on the right.
+            let band = ((fy - 0.22) * 28.0) as i32;
+            let length = 0.5 + 0.3 * ((band * 37 % 11) as f32 / 11.0);
+            let line =
+                window && fy > 0.22 && band % 2 == 0 && (0.17..0.17 + length * 0.66).contains(&fx);
+            let c: [u8; 3] = if line {
+                [70, 72, 78]
+            } else if bar {
+                [226, 226, 230]
+            } else if window {
+                [248, 248, 250]
+            } else {
+                [
+                    (60.0 + fy * 40.0) as u8,
+                    (80.0 + fy * 40.0) as u8,
+                    (110.0 + fy * 30.0) as u8,
+                ]
+            };
+            rgba.extend_from_slice(&[c[0], c[1], c[2], 255]);
+        }
+    }
+    rune::Pixels::from_rgba(w, h, rgba)
+}
+
 fn picture(w: u32, h: u32, hue: f32) -> rune::Pixels {
     let wall = rune::oklch(0.72, 0.05, hue);
     let person = rune::oklch(0.32, 0.03, hue + 180.0);

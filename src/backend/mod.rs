@@ -132,9 +132,9 @@ pub enum Command {
         audio: audio::Choice,
         video: bool,
     },
-    /// Turn this side's camera on in the call in progress, or off.
-    Camera {
-        on: bool,
+    /// Send this side's camera, or its screen, in the call in progress; or nothing.
+    Video {
+        feed: crate::calls::Feed,
     },
     DeclineCall {
         id: String,

@@ -1,6 +1,7 @@
 //! Calls: the offers that ring here, the one call in progress, and what ends it. One person or
-//! a group, voice or video. The window hears of each step through [`State`]'s call methods; the
-//! sound runs in [`super::audio`], the pictures in [`super::video`].
+//! a group, voice or video, with this side's camera or its screen. The window hears of each step
+//! through [`State`]'s call methods; the sound runs in [`super::audio`], the pictures in
+//! [`super::video`].
 //!
 //! One call at a time. An offer that comes during a call is declined, as a phone that is busy
 //! does.
@@ -14,23 +15,30 @@ use rune::AppHandle;
 use tokio::time::timeout;
 use whatsapp_rust::CallError;
 use whatsapp_rust::prelude::*;
-use whatsapp_rust::voip::{CallEvent, CallHandle, KeyframeUrgency, VideoUpgradeToken};
+use whatsapp_rust::voip::{
+    CallEvent, CallHandle, KeyframeUrgency, ScreenShareState, VideoUpgradeToken,
+};
 use whatsapp_rust::wacore::types::call::VideoState;
 use whatsapp_rust::wacore::types::call::{CallAction, IncomingCall};
 use whatsapp_rust::wacore_binary::JidExt;
 
-use crate::calls::Ended;
+use crate::calls::{Ended, Feed, Sending};
 use crate::model::State;
 
 use super::audio::{self, CallAudio, Choice};
 use super::send::address;
-use super::video::{self, Camera, Incoming, Outgoing};
+use super::video::{self, Capture, Incoming, Pictures, Source};
 use super::{Settle, Shared, note};
 
 /// How long an outgoing call rings before it gives up, as WhatsApp's own does.
 const RING_FOR: Duration = Duration::from_secs(60);
 /// How long setting a call up may take before it counts as failed.
 const SETUP: Duration = Duration::from_secs(30);
+/// How often, and how far apart, to try saying this side shares its screen in a group call: a
+/// group takes it only once this side's pictures are on, which takes a moment after turning
+/// them on.
+const SHARE_TRIES: u32 = 6;
+const SHARE_RETRY: Duration = Duration::from_millis(500);
 
 /// The offers ringing here and the call in progress, for one connection.
 #[derive(Default)]
@@ -51,6 +59,16 @@ impl Calls {
     }
 }
 
+impl Shared {
+    /// This side's pictures in the call in progress, while it sends them.
+    fn pictures(&self) -> Option<Pictures> {
+        self.calls
+            .lock()
+            .ok()
+            .and_then(|calls| calls.active.as_ref()?.pictures.clone())
+    }
+}
+
 /// The call in progress and what it holds open.
 struct Active {
     id: String,
@@ -60,8 +78,12 @@ struct Active {
     _sound: CallAudio,
     /// Where the other side's pictures go: made once, the first time the call has video.
     sink: Option<Incoming>,
-    /// The camera, while this side sends pictures.
-    camera: Option<Camera>,
+    /// This side's pictures, while it sends them.
+    pictures: Option<Pictures>,
+    /// The camera or the screen feeding them.
+    capture: Option<Capture>,
+    /// What the window shows of what this side sends.
+    preview: Option<rune::Pixels>,
     /// This side has sent pictures in this call, so turning the camera on again resumes them.
     sent_video: bool,
     /// The other side asked to turn video on, and this is how to say yes.
@@ -89,20 +111,33 @@ fn sink(handle: &AppHandle<State>, slot: &Slot) -> Incoming {
     )
 }
 
-/// Turns the camera on, and shows the window what it sends.
-async fn camera(
-    handle: &AppHandle<State>,
-    name: Option<String>,
-) -> Result<(Outgoing, Camera), String> {
+/// Starts reading the camera (with its name) or a screen, feeding `pictures`. Gives back the
+/// capture, and the preview the window shows of it.
+async fn open(
+    feed: Feed,
+    camera: Option<String>,
+    pictures: Pictures,
+) -> Result<(Capture, rune::Pixels), String> {
     let preview = rune::Pixels::new();
     let opened = {
         let preview = preview.clone();
-        tokio::task::spawn_blocking(move || video::open_camera(name, preview))
-            .await
-            .map_err(|_| "the camera didn't open".to_owned())?
+        tokio::task::spawn_blocking(move || match feed {
+            Feed::Screen(id) => video::share_screen(id, preview, pictures),
+            _ => video::open_camera(camera, preview, pictures),
+        })
+        .await
+        .map_err(|_| "it didn't start".to_owned())?
     }?;
-    handle.update(move |s, _| s.call_preview(Some(preview)));
-    Ok(opened)
+    Ok((opened, preview))
+}
+
+/// What the window shows of what this side sends.
+fn sending(pictures: Option<&Pictures>, preview: Option<&rune::Pixels>) -> Sending {
+    match (pictures.map(Pictures::source), preview) {
+        (Some(Source::Camera), Some(preview)) => Sending::Camera(preview.clone()),
+        (Some(Source::Screen), Some(preview)) => Sending::Screen(preview.clone()),
+        _ => Sending::Nothing,
+    }
 }
 
 /// An offer came in: it rings, unless this account is in a call already. `chat` is the caller's
@@ -191,9 +226,13 @@ pub(super) async fn answer(
     let incoming_sink = offered_video.then(|| sink(&handle, &slot));
     let mut camera_on = None;
     if with_video && offered_video {
-        match camera(&handle, choice.camera.clone()).await {
-            Ok(opened) => camera_on = Some(opened),
-            Err(why) => note(&format!("the camera didn't open: {why}")),
+        let (pictures, outgoing) = Pictures::new(Source::Camera, group);
+        match open(Feed::Camera, choice.camera.clone(), pictures.clone()).await {
+            Ok((capture, preview)) => camera_on = Some((outgoing, pictures, capture, preview)),
+            Err(why) => {
+                note(&format!("the camera didn't open: {why}"));
+                handle.update(move |s, _| s.call_video_failed(false, &why));
+            }
         }
     }
     let voip = client.voip();
@@ -205,7 +244,7 @@ pub(super) async fn answer(
             builder.audio(mic.clone(), speaker.clone())
         };
         match (&camera_on, &incoming_sink) {
-            (Some((source, _)), Some(sink)) => builder.video(source.clone(), sink.clone()),
+            (Some((source, ..)), Some(sink)) => builder.video(source.clone(), sink.clone()),
             _ => builder,
         }
     };
@@ -221,6 +260,13 @@ pub(super) async fn answer(
                 *slot = Some(call.clone());
             }
             let sent_video = camera_on.is_some();
+            let (pictures, capture, preview) = match camera_on {
+                Some((_, pictures, capture, preview)) => {
+                    (Some(pictures), Some(capture), Some(preview))
+                }
+                None => (None, None, None),
+            };
+            let showing = sending(pictures.as_ref(), preview.as_ref());
             if let Ok(mut calls) = shared.calls.lock() {
                 calls.active = Some(Active {
                     id: id.clone(),
@@ -228,7 +274,9 @@ pub(super) async fn answer(
                     group,
                     _sound: sound,
                     sink: incoming_sink,
-                    camera: camera_on.map(|(_, camera)| camera),
+                    pictures,
+                    capture,
+                    preview,
                     sent_video,
                     asked: None,
                     camera_name: choice.camera.clone(),
@@ -236,9 +284,13 @@ pub(super) async fn answer(
             }
             handle.update({
                 let id = id.clone();
-                move |s, _| s.call_answered(&id)
+                move |s, _| {
+                    s.call_answered(&id);
+                    s.call_sending(showing);
+                }
             });
-            watch(handle, shared, id, call, slot, false).await;
+            let me = client.lid().map(|lid| lid.to_non_ad_string());
+            watch(handle, shared, id, call, slot, me, false).await;
         }
         failed => {
             let why = match failed {
@@ -246,7 +298,6 @@ pub(super) async fn answer(
                 _ => "answering took too long".to_owned(),
             };
             note(&format!("answering a call failed: {why}"));
-            handle.update(move |s, _| s.call_preview(None));
             fail(&handle, &id, why);
         }
     }
@@ -282,10 +333,7 @@ pub(super) async fn place(
     with_video: bool,
 ) {
     let fail = |handle: &AppHandle<State>, why: String| {
-        handle.update(move |s, _| {
-            s.call_preview(None);
-            s.call_over("", Ended::Failed(why));
-        });
+        handle.update(move |s, _| s.call_over("", Ended::Failed(why)));
     };
     let Some(peer) = shared.wire(&chat).or_else(|| address(&chat)) else {
         return fail(&handle, "this chat can't be called".to_owned());
@@ -304,8 +352,13 @@ pub(super) async fn place(
     let placed = async {
         let (mic, speaker, sound) = audio::open(&choice)?;
         let (video, camera_on) = if with_video {
-            let (source, camera_on) = camera(&handle, choice.camera.clone()).await?;
-            (Some((source, sink(&handle, &slot))), Some(camera_on))
+            let (pictures, outgoing) = Pictures::new(Source::Camera, peer.is_group());
+            let (capture, preview) =
+                open(Feed::Camera, choice.camera.clone(), pictures.clone()).await?;
+            (
+                Some((outgoing, sink(&handle, &slot))),
+                Some((pictures, capture, preview)),
+            )
         } else {
             (None, None)
         };
@@ -344,6 +397,11 @@ pub(super) async fn place(
     }
     let id = call.call_id().to_owned();
     let sent_video = camera_on.is_some();
+    let (pictures, capture, preview) = match camera_on {
+        Some((pictures, capture, preview)) => (Some(pictures), Some(capture), Some(preview)),
+        None => (None, None, None),
+    };
+    let showing = sending(pictures.as_ref(), preview.as_ref());
     let cancelled = match shared.calls.lock() {
         Ok(mut calls) => {
             calls.placing = false;
@@ -353,7 +411,9 @@ pub(super) async fn place(
                 group: peer.is_group(),
                 _sound: sound,
                 sink: incoming_sink,
-                camera: camera_on,
+                pictures,
+                capture,
+                preview,
                 sent_video,
                 asked: None,
                 camera_name: choice.camera.clone(),
@@ -364,12 +424,16 @@ pub(super) async fn place(
     };
     handle.update({
         let id = id.clone();
-        move |s, _| s.call_placed(&id)
+        move |s, _| {
+            s.call_placed(&id);
+            s.call_sending(showing);
+        }
     });
     if cancelled {
         let _ = call.terminate().await;
     }
-    watch(handle, shared, id, call, slot, true).await;
+    let me = client.lid().map(|lid| lid.to_non_ad_string());
+    watch(handle, shared, id, call, slot, me, true).await;
 }
 
 /// Ends the call in progress, or stops one being placed.
@@ -401,66 +465,136 @@ pub(super) async fn mute(shared: Arc<Shared>, muted: bool) {
     }
 }
 
-/// Turns this side's camera on in the call in progress, or off. On, it answers the other side's
-/// request for video when there is one, resumes this side's pictures when they were sent before,
-/// and else asks to turn the call into a video call.
-pub(super) async fn set_camera(handle: AppHandle<State>, shared: Arc<Shared>, on: bool) {
-    let Some((call, sink_ready, asked, sent, name)) =
+/// Sends this side's camera, or a screen, in the call in progress; or nothing. Starting either
+/// answers the other side's request for video when there is one, resumes this side's pictures
+/// when they were sent before, and else asks to turn the call into a video call. Switching
+/// between them keeps the pictures going and only changes what feeds them. In a group call,
+/// everyone hears when this side starts sharing its screen, and stops.
+pub(super) async fn set_video(handle: AppHandle<State>, shared: Arc<Shared>, feed: Feed) {
+    let Some((call, group, sink_ready, asked, sent, name, pictures)) =
         shared.calls.lock().ok().and_then(|mut calls| {
             let active = calls.active.as_mut()?;
             Some((
                 active.call.clone(),
+                active.group,
                 active.sink.clone(),
-                if on { active.asked.take() } else { None },
+                if feed == Feed::Off {
+                    None
+                } else {
+                    active.asked.take()
+                },
                 active.sent_video,
                 active.camera_name.clone(),
+                active.pictures.clone(),
             ))
         })
     else {
         return;
     };
-    if !on {
-        let _ = call.stop_video().await;
-        if let Ok(mut calls) = shared.calls.lock()
-            && let Some(active) = calls.active.as_mut()
-        {
-            active.camera = None;
-        }
-        handle.update(|s, _| s.call_preview(None));
-        return;
-    }
-    let (source, camera_on) = match camera(&handle, name).await {
-        Ok(opened) => opened,
-        Err(why) => {
-            note(&format!("the camera didn't open: {why}"));
-            handle.update(move |s, _| s.call_camera_failed(&why));
-            return;
-        }
-    };
-    let slot: Slot = Arc::new(Mutex::new(Some(call.clone())));
-    let sink = sink_ready.unwrap_or_else(|| sink(&handle, &slot));
-    let done = match asked {
-        Some(token) => call.accept_video(token, source, sink.clone()).await,
-        None if sent => call.resume_video(source, sink.clone()).await,
-        None => call.start_video(source, sink.clone()).await,
-    };
-    match done {
-        Ok(()) => {
+    let was = pictures.as_ref().map(Pictures::source);
+    let source = match feed {
+        Feed::Off => {
+            if group && was == Some(Source::Screen) {
+                let _ = call.stop_screen_share().await;
+            }
+            if pictures.is_some() {
+                let _ = call.stop_video().await;
+            }
             if let Ok(mut calls) = shared.calls.lock()
                 && let Some(active) = calls.active.as_mut()
             {
-                active.camera = Some(camera_on);
-                active.sink = Some(sink);
-                active.sent_video = true;
+                (active.pictures, active.capture, active.preview) = (None, None, None);
             }
+            handle.update(|s, _| s.call_sending(Sending::Nothing));
+            return;
         }
-        Err(e) => {
+        Feed::Camera => Source::Camera,
+        Feed::Screen(_) => Source::Screen,
+    };
+    let screen = source == Source::Screen;
+    // The camera is on already: nothing to do. (Another screen may replace the one shared.)
+    if was == Some(Source::Camera) && !screen {
+        return;
+    }
+    // What the window shows when this fails: what this side sent before.
+    let unchanged = |handle: &AppHandle<State>, shared: &Shared, why: String| {
+        let showing = shared.calls.lock().ok().and_then(|calls| {
+            let active = calls.active.as_ref()?;
+            Some(sending(active.pictures.as_ref(), active.preview.as_ref()))
+        });
+        handle.update(move |s, _| {
+            s.call_video_failed(screen, &why);
+            s.call_sending(showing.unwrap_or(Sending::Nothing));
+        });
+    };
+    let (pictures, outgoing) = match pictures {
+        Some(pictures) => (pictures, None),
+        None => {
+            let (pictures, outgoing) = Pictures::new(source, group);
+            (pictures, Some(outgoing))
+        }
+    };
+    // The new capture starts before the old one stops, so a screen that can't be read leaves
+    // the camera going.
+    let (capture, preview) = match open(feed, name, pictures.clone()).await {
+        Ok(opened) => opened,
+        Err(why) => {
+            note(&format!("video didn't start: {why}"));
+            return unchanged(&handle, &shared, why);
+        }
+    };
+    pictures.switch(source);
+    if let Some(outgoing) = outgoing {
+        let slot: Slot = Arc::new(Mutex::new(Some(call.clone())));
+        let sink = sink_ready.unwrap_or_else(|| sink(&handle, &slot));
+        let done = match asked {
+            Some(token) => call.accept_video(token, outgoing, sink.clone()).await,
+            None if sent => call.resume_video(outgoing, sink.clone()).await,
+            None => call.start_video(outgoing, sink.clone()).await,
+        };
+        if let Err(e) = done {
             note(&format!("turning video on failed: {e}"));
-            let why = e.to_string();
-            handle.update(move |s, _| {
-                s.call_preview(None);
-                s.call_camera_failed(&why);
-            });
+            drop(capture);
+            return unchanged(&handle, &shared, e.to_string());
+        }
+        if let Ok(mut calls) = shared.calls.lock()
+            && let Some(active) = calls.active.as_mut()
+        {
+            active.sink = Some(sink);
+            active.pictures = Some(pictures);
+            active.sent_video = true;
+        }
+    }
+    if let Ok(mut calls) = shared.calls.lock()
+        && let Some(active) = calls.active.as_mut()
+    {
+        // Replacing the capture stops the one before.
+        active.capture = Some(capture);
+        active.preview = Some(preview.clone());
+    }
+    handle.update(move |s, _| {
+        s.call_sending(if screen {
+            Sending::Screen(preview)
+        } else {
+            Sending::Camera(preview)
+        })
+    });
+    if group && screen && was != Some(Source::Screen) {
+        announce_share(&call).await;
+    } else if group && !screen && was == Some(Source::Screen) {
+        let _ = call.stop_screen_share().await;
+    }
+}
+
+/// Tells a group call this side shares its screen, once the call takes it.
+async fn announce_share(call: &CallHandle) {
+    for _ in 0..SHARE_TRIES {
+        match call.start_screen_share(None).await {
+            Ok(()) => return,
+            Err(e) => {
+                note(&format!("saying the screen is shared: {e}"));
+                tokio::time::sleep(SHARE_RETRY).await;
+            }
         }
     }
 }
@@ -474,6 +608,7 @@ async fn watch(
     id: String,
     call: CallHandle,
     _slot: Slot,
+    me: Option<String>,
     outgoing: bool,
 ) {
     // If the connection ends with the call, the window still hears that it ended.
@@ -502,11 +637,41 @@ async fn watch(
                         continue;
                     }
                     CallEvent::VideoKeyframeNeeded => {
-                        if let Ok(calls) = shared_events.calls.lock()
-                            && let Some(camera) =
-                                calls.active.as_ref().and_then(|a| a.camera.as_ref())
+                        if let Some(pictures) = shared_events.pictures() {
+                            pictures.keyframe();
+                        }
+                        continue;
+                    }
+                    CallEvent::RtcpReceived {
+                        reports_video: true,
+                        report_blocks,
+                        ..
+                    } => {
+                        // How many of this side's pictures the other side lost, at worst.
+                        let lost = report_blocks.iter().map(|b| b.fraction_lost).max();
+                        if let (Some(lost), Some(pictures)) = (lost, shared_events.pictures()) {
+                            pictures.lost(lost);
+                        }
+                        continue;
+                    }
+                    CallEvent::OutboundMediaDropped {
+                        video_access_units, ..
+                    } => {
+                        if video_access_units > 0
+                            && let Some(pictures) = shared_events.pictures()
                         {
-                            camera.keyframe();
+                            pictures.congested();
+                        }
+                        continue;
+                    }
+                    CallEvent::ScreenShareChanged {
+                        participant,
+                        screen_share,
+                    } => {
+                        let who = participant.to_non_ad_string();
+                        if me.as_deref() != Some(who.as_str()) {
+                            let on = screen_share.state == ScreenShareState::Started;
+                            handle.update(move |s, _| s.call_screen_shared(&who, on));
                         }
                         continue;
                     }

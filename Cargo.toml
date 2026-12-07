@@ -32,6 +32,10 @@ cpal = "0.18.2"
 nokhwa = { version = "0.10.11", features = ["input-native", "output-threaded"] }
 openh264 = "0.9.10"
 
+# Sharing the screen in a call: ScreenCaptureKit on a Mac, Windows.Graphics.Capture on Windows.
+[target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
+xcap = "0.9.11"
+
 [features]
 # Live Rust editing through Rune's scripts/rune-hot.
 hot = ["rune/hot"]
