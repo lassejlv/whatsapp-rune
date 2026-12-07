@@ -135,6 +135,21 @@ pub struct Media {
     /// file being sent from somewhere else.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file: Option<String>,
+    /// A video that plays as a GIF: silent, looping, on its own.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub gif: bool,
+}
+
+impl Media {
+    /// What tells one sticker or GIF from another: the checksum of its file, or where
+    /// WhatsApp keeps it when there is none.
+    pub fn identity(&self) -> &str {
+        if self.sha.is_empty() {
+            &self.path
+        } else {
+            &self.sha
+        }
+    }
 }
 
 /// The message another one answers, as it read when it was quoted.
@@ -247,8 +262,19 @@ fn one_line(kind: Kind, text: &str, name: Option<&str>) -> String {
 impl Message {
     /// One line for the chat list.
     pub fn preview(&self) -> String {
+        if self.is_gif() {
+            return match self.text.is_empty() {
+                true => "GIF".to_owned(),
+                false => format!("GIF: {}", flat(&self.text)),
+            };
+        }
         let name = self.media.as_ref().and_then(|m| m.name.as_deref());
         one_line(self.kind, &self.text, name)
+    }
+
+    /// A video that plays as a GIF.
+    pub fn is_gif(&self) -> bool {
+        self.kind == Kind::Video && self.media.as_ref().is_some_and(|m| m.gif)
     }
 
     /// The reactions as shown: each emoji once, with how many gave it and whether this
@@ -408,6 +434,12 @@ pub enum Update {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         hue: Option<u8>,
     },
+    /// A sticker or GIF was made a favourite at this Unix second, or (0) no longer is.
+    /// Favourite stickers are WhatsApp's, the same on every device; favourite GIFs are kept
+    /// here only.
+    Favorite { kind: Kind, media: Media, at: i64 },
+    /// A favourite's file was fetched: a name in the media folder.
+    FavoriteFile { identity: String, file: String },
     /// A chat's profile picture: a file in the app's avatar folder, or none.
     Avatar {
         id: String,
@@ -444,6 +476,23 @@ pub struct Qr {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Menu {
     Profile,
+}
+
+/// What the picker above the composer shows.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Picker {
+    Stickers,
+    Gifs,
+}
+
+/// A sticker or GIF kept as a favourite.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Favorite {
+    /// [`Kind::Sticker`], or [`Kind::Video`] for a GIF.
+    pub kind: Kind,
+    pub media: Media,
+    /// When it became a favourite, Unix seconds.
+    pub at: i64,
 }
 
 /// A chat's profile picture as last fetched.
@@ -718,6 +767,14 @@ pub struct State {
     pub nickname: TextEdit,
     /// Nicknames and colours this person gave chats and people, by address.
     pub custom: HashMap<String, Custom>,
+    /// Favourite stickers and GIFs, latest first.
+    pub favorites: Vec<Favorite>,
+    /// The sticker and GIF picker above the composer, when it is open.
+    pub picker: Option<Picker>,
+    /// GIFs playing in the open chat, by message id, the latest started last. A few at most.
+    pub gifs: Vec<(String, rune::Player)>,
+    /// Favourites whose file is on its way here, by identity.
+    pub fetching_favorites: HashSet<String>,
     /// What this person chose in Settings.
     pub settings: Settings,
     /// The Settings page covers the window.
@@ -791,6 +848,10 @@ impl State {
             profile_of: None,
             nickname: TextEdit::new(""),
             custom: HashMap::new(),
+            favorites: Vec::new(),
+            picker: None,
+            gifs: Vec::new(),
+            fetching_favorites: HashSet::new(),
             settings: Settings::default(),
             settings_open: false,
             store: None,
@@ -1214,6 +1275,17 @@ impl State {
                 self.refresh_picture(&chat, &id);
             }
             Update::Alias { from, to } => self.alias(from, to),
+            Update::Favorite { kind, media, at } => self.fold_favorite(kind, media, at),
+            Update::FavoriteFile { identity, file } => {
+                self.fetching_favorites.remove(&identity);
+                if let Some(f) = self
+                    .favorites
+                    .iter_mut()
+                    .find(|f| f.media.identity() == identity)
+                {
+                    f.media.file = Some(file);
+                }
+            }
             Update::Custom { id, nickname, hue } => {
                 let id = self.canon(id);
                 let custom = Custom {
@@ -1736,13 +1808,13 @@ impl State {
         });
     }
 
-    fn local_id(&mut self) -> String {
+    pub(crate) fn local_id(&mut self) -> String {
         self.next_local += 1;
         format!("local-{}-{}", self.clock.now, self.next_local)
     }
 
     /// What a new message answers, taken from the reply in progress.
-    fn take_quote(&mut self, chat: &str) -> Option<Quote> {
+    pub(crate) fn take_quote(&mut self, chat: &str) -> Option<Quote> {
         let id = self.replying.take()?;
         let m = self.chats.get(chat)?.message(&id)?;
         let name = m.media.as_ref().and_then(|x| x.name.clone());
@@ -1968,6 +2040,8 @@ impl State {
                 file: self
                     .file_of(media)
                     .map(|path| path.to_string_lossy().into_owned()),
+                gif: media.gif,
+                thumb: media.thumb.clone().filter(|_| media.gif),
                 ..Media::default()
             }),
             (_, None) => return,
@@ -2230,7 +2304,7 @@ impl State {
         })
     }
 
-    fn message_in(&self, chat: &str, id: &str) -> Option<&Message> {
+    pub(crate) fn message_in(&self, chat: &str, id: &str) -> Option<&Message> {
         self.chats.get(chat)?.message(id)
     }
 
@@ -2311,15 +2385,16 @@ impl State {
     pub fn shown(&mut self, chat: &str, id: &str) {
         self.refresh_picture(chat, id);
         let auto = self.settings.auto_download
-            && self
-                .message_in(chat, id)
-                .is_some_and(|m| matches!(m.kind, Kind::Photo | Kind::Sticker | Kind::Voice));
+            && self.message_in(chat, id).is_some_and(|m| {
+                matches!(m.kind, Kind::Photo | Kind::Sticker | Kind::Voice) || m.is_gif()
+            });
         if auto {
             self.fetch(chat, id);
         }
+        self.start_gif(chat, id);
     }
 
-    fn refresh_picture(&mut self, chat: &str, id: &str) {
+    pub(crate) fn refresh_picture(&mut self, chat: &str, id: &str) {
         let Some(m) = self.chats.get(chat).and_then(|c| c.message(id)) else {
             return;
         };
@@ -2342,8 +2417,14 @@ impl State {
         let Some(m) = self.message_in(&chat, id) else {
             return;
         };
-        let (kind, path) = (m.kind, m.media.as_ref().and_then(|x| self.file_of(x)));
+        let (kind, gif, path) = (
+            m.kind,
+            m.is_gif(),
+            m.media.as_ref().and_then(|x| self.file_of(x)),
+        );
         match path {
+            // A GIF plays where it is; pressing it pauses it or plays it on.
+            Some(_) if gif => self.toggle_gif(&chat, id),
             None => {
                 self.gone.remove(id);
                 self.opening = Some(id.to_owned());
@@ -2363,6 +2444,9 @@ impl State {
 
     /// A file arrived; if it was asked for by pressing it, it opens or plays.
     pub fn arrived(&mut self, id: &str, tx: &mut Tx) {
+        if let Some(chat) = self.selected.clone() {
+            self.start_gif(&chat, id);
+        }
         if self.opening.as_deref() == Some(id) {
             self.opening = None;
             self.open_media(id, tx);
@@ -2394,7 +2478,7 @@ impl State {
         self.bump_selected();
     }
 
-    fn bump(&mut self, chat: &str) {
+    pub(crate) fn bump(&mut self, chat: &str) {
         if let Some(chat) = self.chats.get_mut(chat) {
             chat.revision += 1;
         }
@@ -2476,6 +2560,11 @@ impl State {
             file: a.file.clone(),
             pic: a.pic.clone(),
             at: a.at,
+        }));
+        out.extend(self.favorites.iter().rev().map(|f| Update::Favorite {
+            kind: f.kind,
+            media: f.media.clone(),
+            at: f.at,
         }));
         out.extend(self.custom.iter().map(|(id, c)| Update::Custom {
             id: id.clone(),
@@ -2606,6 +2695,10 @@ impl State {
         self.aliases.clear();
         self.avatars.clear();
         self.custom.clear();
+        self.favorites.clear();
+        self.fetching_favorites.clear();
+        self.picker = None;
+        self.gifs.clear();
         self.profile.set_open(false);
         self.profile_of = None;
         self.nickname = TextEdit::new("");

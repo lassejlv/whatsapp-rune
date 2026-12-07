@@ -18,6 +18,7 @@ mod profile;
 mod qr;
 mod sample;
 mod settings;
+mod stickers;
 mod store;
 mod time;
 mod ui;
@@ -101,6 +102,10 @@ fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
     if ev.key == Key::Escape && s.searching {
         s.close_search();
+        return true;
+    }
+    if ev.key == Key::Escape && s.picker.is_some() {
+        s.picker = None;
         return true;
     }
     if ev.key == Key::Escape && s.editing.is_some() {
@@ -2059,6 +2064,63 @@ mod tests {
         settle(&mut rt);
         assert!(rt.find("typing").is_none());
         assert!(rt.find("msg-t1").is_some());
+    }
+
+    #[test]
+    fn the_sticker_button_opens_the_picker_and_a_pick_is_sent() {
+        use crate::model::Picker;
+        let mut state = crate::sample::with_stickers(linked());
+        state.select(ASTRID);
+        let mut rt = keyed(state);
+        tap(&mut rt, "composer-row/composer-tools/stickers");
+        assert_eq!(rt.state.picker, Some(Picker::Stickers));
+        assert!(rt.find("picker").is_some());
+        assert!(rt.find("pick-st4").is_some(), "the latest sun, once");
+        assert!(rt.find("pick-st1").is_none(), "not the same sun again");
+        tap(&mut rt, "tab-gifs");
+        assert_eq!(rt.state.picker, Some(Picker::Gifs));
+        let before = rt.state.chats[ASTRID].messages.len();
+        tap(&mut rt, "pick-gf2");
+        let last = rt.state.chats[ASTRID].last().expect("the GIF");
+        assert_eq!(rt.state.chats[ASTRID].messages.len(), before + 1);
+        assert!(last.is_gif() && last.from_me);
+        assert!(rt.state.picker.is_none(), "the picker closes");
+
+        tap(&mut rt, "composer-row/composer-tools/stickers");
+        rt.key(escape());
+        settle(&mut rt);
+        assert!(rt.state.picker.is_none(), "escape closes it");
+        let tree = rt.accessibility_json().to_string();
+        assert!(tree.contains("Stickers and GIFs"));
+    }
+
+    #[test]
+    fn an_empty_picker_says_where_stickers_come_from() {
+        let mut state = linked();
+        state.select(ASTRID);
+        state.picker = Some(crate::model::Picker::Stickers);
+        let rt = runtime(state);
+        assert!(rt.find("picker-empty").is_some());
+    }
+
+    #[test]
+    fn a_sticker_in_a_chat_can_be_kept_with_the_favourites() {
+        let mut state = crate::sample::with_stickers(linked());
+        state.select(ASTRID);
+        let mut rt = runtime(state);
+        rt.update(|_, tx| tx.scroll_into_view("msg-st3"));
+        settle(&mut rt);
+        let (x, y) = rt.find("msg-st3/line/stack/bubble").expect("the sticker");
+        rt.secondary_down(x, y);
+        rt.secondary_up(x, y);
+        settle(&mut rt);
+        let menu = rt.popup_menu().expect("a menu");
+        assert!(menu.find("favorite").is_some());
+        rt.resolve_popup(Some("favorite"))
+            .expect("the menu answers");
+        settle(&mut rt);
+        assert_eq!(rt.state.favorites.len(), 1);
+        assert_eq!(rt.state.favorites[0].kind, Kind::Sticker);
     }
 
     #[test]

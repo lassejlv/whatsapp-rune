@@ -196,6 +196,41 @@ pub const SCENES: &[Scene] = &[
         s.settings.text_size = crate::settings::TextSize::Small;
         s.settings.density = crate::settings::Density::Compact;
     }),
+    ("stickers", |s| {
+        open(s, GROUP);
+        *s = with_stickers(std::mem::replace(s, State::new()));
+        s.picker = Some(crate::model::Picker::Stickers);
+        let heart = s.recent(Kind::Sticker)[2]
+            .1
+            .media
+            .clone()
+            .expect("a sticker");
+        s.set_favorite(Kind::Sticker, &heart, true);
+        ready(s);
+    }),
+    ("gifs", |s| {
+        open(s, GROUP);
+        *s = with_stickers(std::mem::replace(s, State::new()));
+        s.picker = Some(crate::model::Picker::Gifs);
+        ready(s);
+    }),
+    ("stickers-empty", |s| {
+        open(s, GROUP);
+        s.picker = Some(crate::model::Picker::Stickers);
+    }),
+    ("gif", |s| {
+        open(s, ASTRID);
+        *s = with_stickers(std::mem::replace(s, State::new()));
+        let gif = s.recent(Kind::Video)[0].1.media.clone().expect("a GIF");
+        s.send_pick(Kind::Video, &gif);
+        let sun = s.recent(Kind::Sticker)[0]
+            .1
+            .media
+            .clone()
+            .expect("a sticker");
+        s.send_pick(Kind::Sticker, &sun);
+        ready(s);
+    }),
 ];
 
 /// A linked account with `chat` open and its pictures decoded.
@@ -485,4 +520,160 @@ pub fn linked() -> State {
     }
     s.pictures.wait();
     s
+}
+
+/// A few stickers and GIFs from a week ago, in the group and with Astrid: what the picker
+/// offers. They sit below everything else in their chats, so the chats read as before.
+pub fn with_stickers(mut s: State) -> State {
+    let keyed = |n: usize, mime: &str, size: u64| Media {
+        path: format!("/v/t62.15575-24/sample-{n}.enc"),
+        key: to_base64(&[n as u8; 32]),
+        sha: to_base64(&[n as u8 + 100; 32]),
+        enc: to_base64(&[n as u8 + 200; 32]),
+        ..stored(mime, size)
+    };
+    let sticker = |n: usize, shape: Shape| Media {
+        w: 512,
+        h: 512,
+        thumb: Some(to_base64(&sticker_png(shape))),
+        ..keyed(n, "image/webp", 21_000)
+    };
+    let gif = |n: usize, paint: fn(f32, f32) -> [u8; 3]| Media {
+        w: 320,
+        h: 240,
+        secs: 3,
+        gif: true,
+        thumb: Some(to_base64(&jpeg(160, 120, paint))),
+        ..keyed(n, "video/mp4", 182_000)
+    };
+    let week = NOW - 7 * DAY;
+    let m = |chat: &str, message: Message| Update::History {
+        chat: chat.into(),
+        messages: vec![message],
+        earlier: false,
+    };
+    s.apply_all([
+        m(
+            GROUP,
+            from(
+                MADS,
+                media(
+                    sticker(1, Shape::Sun),
+                    kind(Kind::Sticker, msg("st1", false, "", week)),
+                ),
+            ),
+        ),
+        m(
+            GROUP,
+            from(
+                FREJA,
+                media(
+                    sticker(2, Shape::Heart),
+                    kind(Kind::Sticker, msg("st2", false, "", week + 60)),
+                ),
+            ),
+        ),
+        m(
+            GROUP,
+            media(
+                gif(3, waves),
+                kind(Kind::Video, msg("gf1", true, "", week + 120)),
+            ),
+        ),
+        m(
+            ASTRID,
+            media(
+                sticker(4, Shape::Star),
+                kind(Kind::Sticker, msg("st3", true, "", week + 180)),
+            ),
+        ),
+        m(
+            ASTRID,
+            media(
+                gif(5, confetti),
+                kind(Kind::Video, msg("gf2", false, "", week + 240)),
+            ),
+        ),
+        // The same sun again: the picker shows it once.
+        m(
+            ASTRID,
+            media(
+                sticker(1, Shape::Sun),
+                kind(Kind::Sticker, msg("st4", false, "", week + 300)),
+            ),
+        ),
+    ]);
+    s
+}
+
+#[derive(Clone, Copy)]
+enum Shape {
+    Sun,
+    Heart,
+    Star,
+}
+
+/// A sample sticker: a bold shape with a white edge on a clear ground, 256 px.
+fn sticker_png(shape: Shape) -> Vec<u8> {
+    const SIZE: u32 = 256;
+    let fill: [u8; 3] = match shape {
+        Shape::Sun => [247, 190, 58],
+        Shape::Heart => [232, 76, 88],
+        Shape::Star => [120, 170, 240],
+    };
+    // Signed distance-ish: negative inside the shape, in units of the half size.
+    let inside = move |x: f32, y: f32| -> f32 {
+        let (r, a) = ((x * x + y * y).sqrt(), y.atan2(x));
+        match shape {
+            Shape::Sun => {
+                let disc = r - 0.42;
+                let rays = if (a * 12.0).cos() > 0.55 {
+                    r - 0.72
+                } else {
+                    1.0
+                };
+                disc.min(rays)
+            }
+            Shape::Heart => {
+                let (hx, hy) = (x * 1.25, -y * 1.25 + 0.25);
+                let f = (hx * hx + hy * hy - 1.0).powi(3) - hx * hx * hy.powi(3);
+                f.signum() * f.abs().powf(1.0 / 3.0) * 0.4
+            }
+            Shape::Star => r - (0.48 + 0.24 * (a * 5.0 - std::f32::consts::FRAC_PI_2).cos()),
+        }
+    };
+    let picture = image::RgbaImage::from_fn(SIZE, SIZE, |px, py| {
+        let half = SIZE as f32 / 2.0;
+        let (x, y) = ((px as f32 - half) / half, (py as f32 - half) / half);
+        let d = inside(x, y);
+        let edge = 0.07;
+        let soft = |v: f32| (0.5 - v * 60.0).clamp(0.0, 1.0);
+        let body = soft(d);
+        let outline = soft(d - edge);
+        let [r, g, b] = fill;
+        let mix = |c: u8| (c as f32 * body + 255.0 * (1.0 - body)) as u8;
+        image::Rgba([mix(r), mix(g), mix(b), (outline * 255.0) as u8])
+    });
+    let mut out = Vec::new();
+    picture
+        .write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
+        .expect("a sample sticker encodes");
+    out
+}
+
+/// A sample GIF's first frame: sea and sky.
+fn waves(x: f32, y: f32) -> [u8; 3] {
+    let sea = y > 70.0 + (x / 12.0).sin() * 6.0;
+    if sea { [38, 92, 128] } else { [196, 222, 236] }
+}
+
+/// A sample GIF's first frame: confetti on a warm ground.
+fn confetti(x: f32, y: f32) -> [u8; 3] {
+    let cell = ((x / 14.0) as i32 * 7 + (y / 14.0) as i32 * 13).rem_euclid(9);
+    match cell {
+        0 => [232, 76, 88],
+        3 => [247, 190, 58],
+        6 => [80, 160, 120],
+        _ => [242, 232, 218],
+    }
 }

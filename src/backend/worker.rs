@@ -11,14 +11,14 @@ use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::time::timeout;
 use whatsapp_rust::prelude::*;
 use whatsapp_rust::waproto::whatsapp as wa;
-use whatsapp_rust::{EditOptions, RevokeType};
+use whatsapp_rust::{EditOptions, RevokeType, schemas};
 
 use crate::model::{ME, Message, State, Status, Update};
 use crate::store::Store;
 
 use super::media::remove_pasted;
 use super::presence::show_presence;
-use super::protocol::text_message;
+use super::protocol::{sticker_action, text_message};
 use super::send::{address, deliver};
 use super::{Command, FILE_TIMEOUT, Shared, Typed, emit, note, now};
 
@@ -202,6 +202,19 @@ pub(super) async fn carry_out(
                     note("pin failed");
                 }
             }
+            Command::FavoriteSticker { media, favorite } => {
+                // The UI already shows it, and the log has it.
+                let action = sticker_action(&media, favorite);
+                let index = [media.sha.as_str()];
+                let done = timeout(
+                    SEND_TIMEOUT,
+                    client.send_app_state_action(&schemas::FAVORITE_STICKER, &index, &action),
+                )
+                .await;
+                if !matches!(done, Ok(Ok(()))) {
+                    note("favourite sticker failed");
+                }
+            }
             Command::Archive { chat, archived } => {
                 store.append(vec![Update::Archive {
                     id: chat.clone(),
@@ -253,6 +266,7 @@ pub(super) async fn carry_out(
             }
             // These never wait behind a send: the session routes them elsewhere.
             Command::Fetch { .. }
+            | Command::FetchFavorite { .. }
             | Command::Typing { .. }
             | Command::Find { .. }
             | Command::Earlier { .. }

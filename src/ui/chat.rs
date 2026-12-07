@@ -13,7 +13,7 @@ use rune_kit::shell::Toolbar;
 
 use super::parts::{self, avatar, kind_icon, status_mark, status_words};
 use super::theme::Theme;
-use crate::model::{self, Chat, Kind, Media, Message, Quote, State, Status};
+use crate::model::{self, Chat, Kind, Media, Message, Picker, Quote, State, Status};
 use crate::settings::Density;
 
 /// Messages from one sender this close together read as one run.
@@ -645,13 +645,25 @@ fn picture(s: &State, chat: &Chat, m: &Message, media: &Media, t: &Theme, over: 
     if let Some(pixels) = full {
         p = p.child(layer(pixels));
     }
+    // A GIF plays where it is, silent and looping, once its file is here.
+    let gif = m.is_gif();
+    let player = s.gif_player(&m.id).filter(|_| gif);
+    if let Some(player) = player {
+        p = p.child(
+            pinned(rune::el(), COVER)
+                .radius(12.0)
+                .video(player, SurfaceFit::Fill),
+        );
+    }
 
     let here = media.file.is_some();
     let gone = !here && s.gone.contains(&m.id);
     let shade = Color::BLACK.alpha(0.5);
+    let paused = player.is_some_and(|p| !p.is_playing());
     let glyph = match m.kind {
-        Kind::Video => Some(&parts::PLAY),
         _ if gone => Some(&parts::DOWNLOAD),
+        Kind::Video if gif && (player.is_none() || !paused) => None,
+        Kind::Video => Some(&parts::PLAY),
         _ => None,
     };
     if let Some(glyph) = glyph {
@@ -675,7 +687,14 @@ fn picture(s: &State, chat: &Chat, m: &Message, media: &Media, t: &Theme, over: 
             .fill(shade)
             .child(e)
     };
-    if m.kind == Kind::Video && media.secs > 0 {
+    if gif {
+        p = p.child(pinned(
+            tag(text("GIF")
+                .font(t.font(11.0, 500.0))
+                .color(Color::WHITE.alpha(0.92))),
+            (Some(6.0), None, None, Some(6.0)),
+        ));
+    } else if m.kind == Kind::Video && media.secs > 0 {
         p = p.child(pinned(
             tag(text(model::length_words(media.secs as f64))
                 .font(t.numeric(11.0, 400.0))
@@ -690,6 +709,8 @@ fn picture(s: &State, chat: &Chat, m: &Message, media: &Media, t: &Theme, over: 
     let label = match (m.kind, gone, s.fetching.contains(&m.id)) {
         (_, true, _) => format!("{}, not available. Try again", m.kind.label()),
         (_, _, true) => format!("{}, fetching", m.kind.label()),
+        (Kind::Video, ..) if gif && player.is_some() && !paused => "Pause GIF".to_owned(),
+        (Kind::Video, ..) if gif => "Play GIF".to_owned(),
         (Kind::Video, ..) => "Play video".to_owned(),
         _ => format!("Open {}", m.kind.label().to_lowercase()),
     };
@@ -938,6 +959,19 @@ fn menu(s: &mut State, id: &str, at: PointerPress, tx: &mut Tx) {
     if !m.text.is_empty() {
         items = items.item(PopupItem::new("copy", "Copy"));
     }
+    // A sticker or GIF WhatsApp has a file for can be kept with the favourites.
+    let keepable = (m.kind == Kind::Sticker || m.is_gif())
+        .then_some(m.media.as_ref())
+        .flatten()
+        .filter(|x| !x.path.is_empty() && !x.key.is_empty())
+        .map(|x| (m.kind, x.clone()));
+    if let Some((_, media)) = &keepable {
+        items = items.item(if s.is_favorite(media) {
+            PopupItem::new("unfavorite", "Remove from favourites")
+        } else {
+            PopupItem::new("favorite", "Add to favourites")
+        });
+    }
     if file.is_some() {
         let reveal = if cfg!(target_os = "macos") {
             "Show in Finder"
@@ -987,6 +1021,11 @@ fn menu(s: &mut State, id: &str, at: PointerPress, tx: &mut Tx) {
                 }
             }
             Some("retry") => s.retry(&id),
+            Some(choice @ ("favorite" | "unfavorite")) => {
+                if let Some((kind, media)) = &keepable {
+                    s.set_favorite(*kind, media, choice == "favorite");
+                }
+            }
             Some(pick) => {
                 if let Some(emoji) = pick.strip_prefix("react:") {
                     s.react(&id, emoji);
@@ -1159,6 +1198,20 @@ fn composer(s: &State, chat: &Chat, t: &Theme) -> El {
         .build(k)
         .key("draft");
 
+    // Stickers and GIFs: a quiet button beside attach, and the picker above the card.
+    let picking = s.picker.is_some();
+    let mut stickers =
+        quiet_button(t, "stickers", "Stickers and GIFs", &parts::STICKER, 30.0).expanded(picking);
+    if picking {
+        stickers = stickers.fill(t.selected);
+    }
+    let stickers = stickers.on_press(|s: &mut State| {
+        s.picker = match s.picker {
+            Some(_) => None,
+            None => Some(Picker::Stickers),
+        };
+    });
+
     let attach = quiet_button(t, "attach", "Attach files", &parts::PAPERCLIP, 30.0).on_press_tx(
         |_: &mut State, tx: &mut Tx| {
             let options = FileDialogOptions {
@@ -1231,20 +1284,29 @@ fn composer(s: &State, chat: &Chat, t: &Theme) -> El {
     // An edit changes only the text, so there is nothing to attach.
     let mut field_row = row().key("composer-row").w_full().items_end().gap(4.0);
     if !editing_now {
-        field_row = field_row.child(col().pb(1.0).child(attach));
+        field_row = field_row.child(
+            row()
+                .key("composer-tools")
+                .pb(1.0)
+                .child(attach)
+                .child(stickers),
+        );
     }
     card = card.child(
         field_row
             .child(col().grow(1.0).min_w(0.0).child(field))
             .child(col().pb(1.0).pl(2.0).child(send)),
     );
-    col()
+    let mut area = col()
         .key("composer-area")
         .w_full()
         .px(16.0)
         .pt(4.0)
-        .pb(16.0)
-        .child(card)
+        .pb(16.0);
+    if let Some(tab) = s.picker.filter(|_| !editing_now) {
+        area = area.child(super::picker::picker(s, t, tab));
+    }
+    area.child(card)
 }
 
 #[cfg(test)]

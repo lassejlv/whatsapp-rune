@@ -3,6 +3,7 @@
 mod chat;
 mod link;
 mod parts;
+mod picker;
 mod profile;
 mod settings;
 mod sidebar;

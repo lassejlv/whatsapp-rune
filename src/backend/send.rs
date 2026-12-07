@@ -12,7 +12,7 @@ use whatsapp_rust::waproto::whatsapp as wa;
 use crate::model::{Detail, Kind, Media, Message, Quote};
 
 use super::media::attach;
-use super::protocol::{contacts_message, sticker_message, text_message};
+use super::protocol::{contacts_message, gif_message, sticker_message, text_message};
 use super::{Shared, note};
 
 /// Where a message, and an edit, deletion or reaction of one, is sent: the chat's own
@@ -116,6 +116,11 @@ pub(super) async fn deliver(
             return Some((created.send_result().message_id.to_string(), None));
         }
         (Kind::Sticker, Some(media), _) => (sticker_message(media, context)?, None),
+        // A GIF picked from the chats goes out under the keys it has; a forwarded one, which
+        // has only its file, is uploaded again below.
+        (Kind::Video, Some(media), _) if media.gif && !media.key.is_empty() => {
+            (gif_message(media, context)?, None)
+        }
         (Kind::Location, _, Some(Detail::Location { lat, lng, address })) => {
             let mut location = wa::message::LocationMessage::default();
             location.degrees_latitude = Some(*lat);

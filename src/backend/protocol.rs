@@ -6,7 +6,7 @@ use whatsapp_rust::wacore_binary::JidExt;
 use whatsapp_rust::waproto::protobuf::MessageField;
 use whatsapp_rust::waproto::whatsapp as wa;
 
-use crate::model::{Card, Detail, Kind, Media};
+use crate::model::{Card, Detail, Kind, Media, Update};
 use crate::pictures::{from_base64, to_base64};
 
 use super::now;
@@ -166,6 +166,7 @@ pub(super) fn content(message: &wa::Message) -> Option<Content> {
             h: video.height.unwrap_or(0),
             secs: video.seconds.unwrap_or(0),
             thumb: video.jpeg_thumbnail.as_deref().map(to_base64),
+            gif: video.gif_playback == Some(true),
             ..stored!(video)
         };
         return with(Kind::Video, caption(), media);
@@ -310,6 +311,89 @@ pub(super) fn text_message(text: &str, context: Option<wa::ContextInfo>) -> wa::
     message
 }
 
+/// A GIF sent again under the keys it already has on WhatsApp's servers: a silent video that
+/// loops.
+pub(super) fn gif_message(media: &Media, context: Option<wa::ContextInfo>) -> Option<wa::Message> {
+    let mut video = wa::message::VideoMessage::default();
+    video.direct_path = Some(media.path.clone());
+    video.media_key = Some(from_base64(&media.key)?);
+    video.file_sha256 = Some(from_base64(&media.sha)?);
+    video.file_enc_sha256 = Some(from_base64(&media.enc)?);
+    video.file_length = Some(media.size);
+    video.mimetype = Some(media.mime.clone()).filter(|m| !m.is_empty());
+    video.width = Some(media.w).filter(|w| *w > 0);
+    video.height = Some(media.h).filter(|h| *h > 0);
+    video.seconds = Some(media.secs).filter(|s| *s > 0);
+    video.jpeg_thumbnail = media.thumb.as_deref().and_then(from_base64);
+    video.gif_playback = Some(true);
+    video.context_info = context.map(MessageField::some).unwrap_or_default();
+    let mut wire = wa::Message::default();
+    wire.video_message = MessageField::some(video);
+    Some(wire)
+}
+
+/// A favourite sticker as another device made it one: its file's keys, its checksum (the
+/// favourite's identity) and when. `None` when it carries too little to send or fetch.
+pub(super) fn favorite_sticker(
+    favorite: &whatsapp_rust::wacore::types::events::FavoriteStickerUpdate,
+) -> Option<Update> {
+    let action = &favorite.action;
+    let on = action.is_favorite?;
+    let media = Media {
+        path: action.direct_path.clone().unwrap_or_default(),
+        key: action
+            .media_key
+            .as_deref()
+            .map(to_base64)
+            .unwrap_or_default(),
+        sha: favorite.filehash.clone(),
+        enc: action
+            .file_enc_sha256
+            .as_deref()
+            .map(to_base64)
+            .unwrap_or_default(),
+        size: action.file_length.unwrap_or(0),
+        mime: action.mimetype.clone().unwrap_or_default(),
+        w: action.width.unwrap_or(0),
+        h: action.height.unwrap_or(0),
+        ..Media::default()
+    };
+    if on && (media.path.is_empty() || media.key.is_empty() || action.is_lottie == Some(true)) {
+        return None;
+    }
+    let at = if on {
+        unix_secs(favorite.timestamp.as_secs() as u64).max(1)
+    } else {
+        0
+    };
+    Some(Update::Favorite {
+        kind: Kind::Sticker,
+        media,
+        at,
+    })
+}
+
+/// What tells WhatsApp a sticker became a favourite, or no longer is.
+pub(super) fn sticker_action(media: &Media, favorite: bool) -> wa::SyncActionValue {
+    let mut sticker = wa::sync_action_value::StickerAction::default();
+    sticker.direct_path = Some(media.path.clone()).filter(|p| !p.is_empty());
+    sticker.media_key = from_base64(&media.key);
+    sticker.file_enc_sha256 = from_base64(&media.enc);
+    sticker.mimetype = Some(media.mime.clone()).filter(|m| !m.is_empty());
+    sticker.width = Some(media.w).filter(|w| *w > 0);
+    sticker.height = Some(media.h).filter(|h| *h > 0);
+    sticker.file_length = Some(media.size).filter(|s| *s > 0);
+    sticker.is_favorite = Some(favorite);
+    let mut value = wa::SyncActionValue::default();
+    value.sticker_action = MessageField::some(sticker);
+    value.timestamp = Some(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as i64),
+    );
+    value
+}
+
 /// A sticker sent again under the keys it already has on WhatsApp's servers.
 pub(super) fn sticker_message(
     media: &Media,
@@ -371,6 +455,98 @@ mod tests {
             }) => (kind, text, detail.map(|d| *d)),
             _ => panic!("not a new message"),
         }
+    }
+
+    fn keyed() -> Media {
+        Media {
+            path: "/v/t62.7161-24/gif.enc".into(),
+            key: to_base64(&[1u8; 32]),
+            sha: to_base64(&[2u8; 32]),
+            enc: to_base64(&[3u8; 32]),
+            size: 182_000,
+            mime: "video/mp4".into(),
+            w: 320,
+            h: 240,
+            secs: 3,
+            thumb: Some(to_base64(b"jpeg")),
+            gif: true,
+            ..Media::default()
+        }
+    }
+
+    #[test]
+    fn a_gif_goes_out_under_its_keys_and_reads_back_as_a_gif() {
+        let media = keyed();
+        let wire = gif_message(&media, None).expect("a GIF");
+        let video = wire.video_message.as_option().expect("set");
+        assert_eq!(video.gif_playback, Some(true));
+        assert_eq!(video.media_key.as_deref(), Some(&[1u8; 32][..]));
+        assert_eq!(video.jpeg_thumbnail.as_deref(), Some(&b"jpeg"[..]));
+        let Some(Content::New {
+            kind,
+            media: Some(back),
+            ..
+        }) = content(&wire)
+        else {
+            panic!("a message with a file");
+        };
+        assert_eq!(kind, Kind::Video);
+        assert!(back.gif, "it stays a GIF");
+        assert_eq!((back.path, back.w, back.h), (media.path, 320, 240));
+    }
+
+    #[test]
+    fn a_favourite_sticker_from_the_phone_becomes_one_here_and_goes_back_the_same() {
+        use whatsapp_rust::wacore::types::events::FavoriteStickerUpdate;
+        let media = Media {
+            mime: "image/webp".into(),
+            w: 512,
+            h: 512,
+            gif: false,
+            thumb: None,
+            secs: 0,
+            ..keyed()
+        };
+        let mut action = sticker_action(&media, true)
+            .sticker_action
+            .take()
+            .expect("set");
+        assert_eq!(action.is_favorite, Some(true));
+        assert_eq!(action.direct_path.as_deref(), Some(media.path.as_str()));
+        let update = |action: &wa::sync_action_value::StickerAction| {
+            FavoriteStickerUpdate::builder()
+                .filehash(media.sha.clone())
+                .timestamp(whatsapp_rust::wacore::time::from_secs(1_700_000_000).unwrap())
+                .action(Box::new(action.clone()))
+                .from_full_sync(true)
+                .build()
+        };
+        match favorite_sticker(&update(&action)) {
+            Some(Update::Favorite {
+                kind,
+                media: back,
+                at,
+            }) => {
+                assert_eq!((kind, at), (Kind::Sticker, 1_700_000_000));
+                assert_eq!(
+                    (back.path.as_str(), back.key.as_str(), back.sha.as_str()),
+                    (media.path.as_str(), media.key.as_str(), media.sha.as_str())
+                );
+                assert_eq!((back.w, back.size), (512, media.size));
+            }
+            other => panic!("a favourite, not {other:?}"),
+        }
+        action.is_favorite = Some(false);
+        assert!(matches!(
+            favorite_sticker(&update(&action)),
+            Some(Update::Favorite { at: 0, .. })
+        ));
+        action.is_lottie = Some(true);
+        action.is_favorite = Some(true);
+        assert!(
+            favorite_sticker(&update(&action)).is_none(),
+            "an animated one this app can't draw"
+        );
     }
 
     #[test]

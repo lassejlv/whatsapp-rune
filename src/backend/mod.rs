@@ -106,6 +106,16 @@ pub enum Command {
         chat: String,
         until: i64,
     },
+    /// Fetch a favourite sticker's (or GIF's) file into the media folder.
+    FetchFavorite {
+        kind: Kind,
+        media: Media,
+    },
+    /// Make a sticker one of the account's favourites, or no longer one, on every device.
+    FavoriteSticker {
+        media: Media,
+        favorite: bool,
+    },
     /// Show the account as online, or stop.
     Presence {
         available: bool,

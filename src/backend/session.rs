@@ -21,10 +21,10 @@ use crate::qr;
 use crate::store::Store;
 
 use super::history::earlier;
-use super::media::fetch;
+use super::media::{fetch, fetch_favorite};
 use super::people::find;
 use super::presence::show_presence;
-use super::protocol::{muted_until, pinned_at};
+use super::protocol::{favorite_sticker, muted_until, pinned_at};
 use super::{Command, Settle, Shared, Typed, Want, emit, note};
 
 /// A "typing" notice with no "stopped" after it is dropped after this long.
@@ -91,6 +91,11 @@ impl Session {
                     .spawn(earlier(client, handle, shared, (chat, id, from_me, ts)));
             }
             Command::Avatar { id } => self.want(id, false),
+            Command::FetchFavorite { kind, media } => {
+                let (store, shared) = (self.store.clone(), self.shared.clone());
+                self.shared
+                    .spawn(fetch_favorite(client, handle, store, shared, kind, media));
+            }
             Command::Send {
                 chat,
                 message,
@@ -289,6 +294,11 @@ impl Session {
                     0
                 };
                 self.emit(vec![Update::Pin { id, at }]);
+            }
+            Event::FavoriteStickerUpdate(favorite) => {
+                if let Some(update) = favorite_sticker(favorite) {
+                    self.emit(vec![update]);
+                }
             }
             Event::PictureUpdate(picture) => {
                 let chat = self.chat(&picture.jid, None).await;
