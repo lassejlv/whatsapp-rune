@@ -197,6 +197,19 @@ pub const SCENES: &[Scene] = &[
         s.settings.text_size = crate::settings::TextSize::Small;
         s.settings.density = crate::settings::Density::Compact;
     }),
+    ("mention-suggest", |s| {
+        open(s, GROUP);
+        s.draft = rune::TextEdit::new("Tager @Freja Lund og @");
+        s.draft.set_marks(vec![rune::MarkRange::new(
+            6..17,
+            rune::Mark::Pill(FREJA.into()),
+        )]);
+        s.draft.focused = true;
+    }),
+    ("mentions", |s| {
+        open(s, GROUP);
+        with_mentions(s);
+    }),
     ("stickers", |s| {
         open(s, GROUP);
         *s = with_stickers(std::mem::replace(s, State::new()));
@@ -715,6 +728,90 @@ pub fn with_stickers(mut s: State) -> State {
         ),
     ]);
     s
+}
+
+/// Mentions in the running group, of this account and of others, and a muted group whose
+/// unread message mentions this account.
+fn with_mentions(s: &mut State) {
+    const MINE: &str = "4529384756@s.whatsapp.net";
+    const STAIRS: &str = "120363055512340000@g.us";
+    let mentioning = |ids: &[&str], mut m: Message| {
+        m.mentions = ids.iter().map(|id| (*id).to_owned()).collect();
+        m
+    };
+    let m = |chat: &str, message: Message| Update::History {
+        chat: chat.into(),
+        messages: vec![message],
+        earlier: false,
+    };
+    s.apply_all([
+        m(
+            GROUP,
+            mentioning(
+                &[MINE],
+                from(
+                    MADS,
+                    msg(
+                        "gm1",
+                        false,
+                        "@4529384756 tager du kaffen med på søndag?",
+                        NOW - 9 * MIN,
+                    ),
+                ),
+            ),
+        ),
+        m(
+            GROUP,
+            mentioning(
+                &[SOREN],
+                from(
+                    FREJA,
+                    msg(
+                        "gm2",
+                        false,
+                        "Og @4531445566, kom forbi caféen bagefter. Vi sidder ved vinduet",
+                        NOW - 6 * MIN,
+                    ),
+                ),
+            ),
+        ),
+        m(
+            GROUP,
+            mentioning(
+                &[MADS, FREJA],
+                msg(
+                    "gm3",
+                    true,
+                    "Klart. @4526778899 @4528901234 skal I have noget med?",
+                    NOW - 4 * MIN,
+                ),
+            ),
+        ),
+        Update::Chat {
+            id: STAIRS.into(),
+            name: Some("Opgang 48".into()),
+            unread: None,
+        },
+        Update::Mute {
+            id: STAIRS.into(),
+            until: i64::MAX,
+        },
+        Update::Message {
+            chat: STAIRS.into(),
+            message: mentioning(
+                &[MINE],
+                from(
+                    BJORK,
+                    msg(
+                        "o1",
+                        false,
+                        "@4529384756 din pakke står hos mig på 2. sal",
+                        NOW - 20 * MIN,
+                    ),
+                ),
+            ),
+        },
+    ]);
 }
 
 #[derive(Clone, Copy)]

@@ -13,6 +13,7 @@
 mod backend;
 mod calls;
 mod files;
+mod mentions;
 mod model;
 mod pictures;
 mod profile;

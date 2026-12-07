@@ -291,6 +291,26 @@ pub(super) fn content(message: &wa::Message) -> Option<Content> {
     })
 }
 
+/// The addresses a message mentions, from its ContextInfo.mentioned_jid; for an edit, those
+/// of the message it changes to. The text has each as "@" and its user part.
+pub(super) fn mentioned(message: &wa::Message) -> Vec<Jid> {
+    let edited = message
+        .get_base_message()
+        .protocol_message
+        .as_option()
+        .and_then(|p| p.edited_message.as_option());
+    edited
+        .unwrap_or(message)
+        .context_info()
+        .map(|c| {
+            c.mentioned_jid
+                .iter()
+                .filter_map(|j| j.parse().ok())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// Whether a message arrived marked as passed on from another chat.
 pub(super) fn forwarded(message: &wa::Message) -> bool {
     message
@@ -654,5 +674,34 @@ mod tests {
         assert_eq!(sticker.direct_path.as_deref(), Some(media.path.as_str()));
         assert_eq!(sticker.media_key.as_deref(), Some(&[1u8; 32][..]));
         assert_eq!((sticker.width, sticker.height), (Some(512), Some(512)));
+    }
+
+    #[test]
+    fn mentions_are_read_from_a_message_and_from_an_edit_of_it() {
+        let mut context = wa::ContextInfo::default();
+        context.mentioned_jid = vec![
+            "4526778899@s.whatsapp.net".into(),
+            "88112233445566@lid".into(),
+        ];
+        let wire = text_message("@4526778899 og @88112233445566", Some(context.clone()));
+        let read: Vec<String> = mentioned(&wire).iter().map(|j| j.to_string()).collect();
+        assert_eq!(read, ["4526778899@s.whatsapp.net", "88112233445566@lid"]);
+        assert_eq!(
+            detail_of(&wire).1,
+            "@4526778899 og @88112233445566",
+            "the text keeps the numbers"
+        );
+
+        // An edit's mentions are those of the message it changes to.
+        let mut key = wa::MessageKey::default();
+        key.id = Some("3EB0EDITED".into());
+        let mut protocol = wa::message::ProtocolMessage::default();
+        protocol.r#type = Some(wa::message::protocol_message::Type::MESSAGE_EDIT);
+        protocol.key = MessageField::some(key);
+        protocol.edited_message = MessageField::some(text_message("@4526778899", Some(context)));
+        let mut edit = wa::Message::default();
+        edit.protocol_message = MessageField::some(protocol);
+        assert_eq!(mentioned(&edit).len(), 2);
+        assert!(mentioned(&text_message("Hej", None)).is_empty());
     }
 }
