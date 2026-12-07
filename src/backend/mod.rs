@@ -10,6 +10,7 @@ mod history;
 mod incoming;
 mod media;
 mod people;
+mod polls;
 mod presence;
 mod protocol;
 pub mod record;
@@ -155,6 +156,20 @@ pub enum Command {
         available: bool,
     },
     Logout,
+    /// Answer a poll with these options, by place and by name (none takes the answer back),
+    /// at this Unix millisecond. The window already shows it.
+    Vote {
+        chat: String,
+        id: String,
+        key: crate::polls::PollKey,
+        picked: Vec<u32>,
+        names: Vec<String>,
+        at: i64,
+    },
+    /// Open votes that arrived sealed, each with what its poll seals votes with.
+    OpenVotes {
+        votes: Vec<crate::polls::Opening>,
+    },
 }
 
 #[derive(Clone)]

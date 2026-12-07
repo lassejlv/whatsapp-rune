@@ -73,6 +73,8 @@ impl Session {
                 .filter(|n| !n.trim().is_empty());
 
             let mut messages = Vec::new();
+            // The answers polls had, which follow the chat's history.
+            let mut votes = Vec::new();
             for entry in &conversation.messages {
                 let Some(info) = entry.message.as_option() else {
                     continue;
@@ -87,13 +89,15 @@ impl Session {
                         kind,
                         mut text,
                         media,
-                        detail,
+                        mut detail,
                     }),
                 ) = (key.id.clone(), content(message))
                 else {
                     continue;
                 };
                 let mentions = self.mentions(message, &mut text).await;
+                self.history_poll((&jid, &chat), info, &mut detail, &mut votes)
+                    .await;
                 let from_me = key.from_me.unwrap_or(false);
                 let mut sender = None;
                 if group
@@ -194,6 +198,7 @@ impl Session {
                     messages,
                     earlier: on_demand,
                 });
+                updates.append(&mut votes);
             } else if on_demand {
                 // The phone had nothing older for this chat.
                 self.handle.update(move |s, _| s.earlier_done(&chat, true));

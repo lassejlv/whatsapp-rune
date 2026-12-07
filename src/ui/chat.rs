@@ -491,8 +491,11 @@ fn bubble(s: &State, chat: &Chat, m: &Message, starts: bool, ends: bool, t: &The
     } else {
         t.text
     };
-    let caption = !m.text.is_empty();
+    // A poll draws its question itself.
+    let mut poll = super::poll::bubble(s, m, t, meta(s, m, t, false));
+    let caption = !m.text.is_empty() && poll.is_none();
     match (m.kind, media) {
+        (Kind::Poll, _) if poll.is_some() => b = b.children(poll.take()),
         (Kind::Photo | Kind::Video | Kind::Sticker, Some(media)) => {
             let over = (!caption && !sticker).then(|| meta(s, m, t, true));
             b = b.child(picture(s, chat, m, media, t, over));
@@ -1235,19 +1238,28 @@ fn composer(s: &State, chat: &Chat, t: &Theme) -> El {
         };
     });
 
-    let attach = quiet_button(t, "attach", "Attach files", &parts::PAPERCLIP, 30.0).on_press_tx(
-        |_: &mut State, tx: &mut Tx| {
-            let options = FileDialogOptions {
-                title: "Send files".into(),
-                ..Default::default()
-            };
-            tx.open_files(options, |s: &mut State, picked, _: &mut Tx| {
-                if let Ok(Some(files)) = picked {
-                    s.stage(&files);
-                }
-            });
-        },
-    );
+    // Attach offers files, or a poll.
+    let attach = quiet_button(
+        t,
+        "attach",
+        "Attach files or a poll",
+        &parts::PAPERCLIP,
+        30.0,
+    )
+    .on_press_tx(|_: &mut State, tx: &mut Tx| {
+        let menu = PopupMenu::new()
+            .item(PopupItem::new("files", "Photos and files"))
+            .item(PopupItem::new("poll", "Poll"));
+        tx.popup_menu(
+            menu,
+            "attach",
+            |s: &mut State, picked, tx: &mut Tx| match picked {
+                Some("files") => pick_files(tx),
+                Some("poll") => s.open_poll_form(),
+                _ => {}
+            },
+        );
+    });
 
     // The send button is the screen's one primary action: stone when there is something to send.
     let mut send = row()
@@ -1335,7 +1347,23 @@ fn composer(s: &State, chat: &Chat, t: &Theme) -> El {
     if let Some(tab) = s.picker.filter(|_| !editing_now) {
         area = area.child(super::picker::picker(s, t, tab));
     }
+    if !editing_now {
+        area = area.children(super::poll::form(s, t));
+    }
     area.child(card)
+}
+
+/// Asks for files to send with the next message.
+fn pick_files(tx: &mut Tx) {
+    let options = FileDialogOptions {
+        title: "Send files".into(),
+        ..Default::default()
+    };
+    tx.open_files(options, |s: &mut State, picked, _: &mut Tx| {
+        if let Ok(Some(files)) = picked {
+            s.stage(&files);
+        }
+    });
 }
 
 #[cfg(test)]

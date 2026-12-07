@@ -226,6 +226,12 @@ pub enum Detail {
         options: Vec<String>,
         /// How many options one person may pick.
         choose: u32,
+        /// Each person's latest answer (see [`crate::polls`]).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        votes: Vec<crate::polls::Vote>,
+        /// What its votes are sealed with; none for a poll that can't be voted in from here.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key: Option<crate::polls::PollKey>,
     },
     /// An info line: the person's security code changed (they reinstalled WhatsApp or
     /// moved to a new phone), and this device now trusts their new one.
@@ -464,6 +470,23 @@ pub enum Update {
         /// When this was last checked, Unix seconds.
         #[serde(default)]
         at: i64,
+    },
+    /// Someone's answer to a poll, which replaces the one they gave before: the options they
+    /// picked, by place (none takes the answer back), and when, Unix milliseconds. `who` is
+    /// an address, or [`ME`].
+    Vote {
+        chat: ChatId,
+        id: String,
+        who: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        picked: Vec<u32>,
+        at: i64,
+    },
+    /// What a poll this device sent seals its votes with, once WhatsApp has it.
+    PollKey {
+        chat: ChatId,
+        id: String,
+        key: crate::polls::PollKey,
     },
 }
 
@@ -797,6 +820,8 @@ pub struct State {
     pub picker: Option<Picker>,
     /// The list of people to mention above the composer, when "@" is typed in a group.
     pub mentioning: crate::mentions::Suggesting,
+    /// The new-poll form, and votes waiting for their poll.
+    pub polls: crate::polls::Polls,
     /// GIFs playing in the open chat, by message id, the latest started last. A few at most.
     pub gifs: Vec<(String, rune::Player)>,
     /// Favourites whose file is on its way here, by identity.
@@ -881,6 +906,7 @@ impl State {
             recording: None,
             picker: None,
             mentioning: Default::default(),
+            polls: Default::default(),
             gifs: Vec::new(),
             fetching_favorites: HashSet::new(),
             settings: Settings::default(),
@@ -925,6 +951,7 @@ impl State {
         for update in updates {
             self.fold(update);
         }
+        self.open_waiting_votes();
         self.sort();
         self.announce();
         self.sync_badge();
@@ -1026,7 +1053,7 @@ impl State {
     }
 
     /// The address everything about `id` is kept under.
-    fn canon(&self, id: String) -> String {
+    pub(crate) fn canon(&self, id: String) -> String {
         match self.aliases.get(&id) {
             Some(to) => to.clone(),
             None => id,
@@ -1341,6 +1368,14 @@ impl State {
                     .avatar(&id, file.as_ref().map(|f| self.avatar_dir.join(f)));
                 self.avatars.insert(id, Avatar { file, pic, at });
             }
+            Update::Vote {
+                chat,
+                id,
+                who,
+                picked,
+                at,
+            } => self.fold_vote(chat, id, who, picked, at),
+            Update::PollKey { chat, id, key } => self.fold_poll_key(chat, id, key),
         }
     }
 
@@ -1481,6 +1516,7 @@ impl State {
                     }
                 }
                 changed |= crate::mentions::rename(message, &from, &to);
+                changed |= crate::polls::rename_voter(message, &from, &to);
             }
             if changed {
                 chat.revision += 1;
@@ -2090,8 +2126,13 @@ impl State {
             }),
             (_, None) => return,
         };
-        // Passed on, a mention is the name it read as: WhatsApp drops the mentions.
-        let (kind, text, detail) = (m.kind, self.named(m).0, m.detail.clone());
+        // Passed on, a mention is the name it read as: WhatsApp drops the mentions. A poll goes
+        // without its votes.
+        let (kind, text, detail) = (
+            m.kind,
+            self.named(m).0,
+            m.detail.as_deref().map(Detail::copied),
+        );
         let ts = self
             .clock
             .now
@@ -2759,6 +2800,7 @@ impl State {
         self.favorites.clear();
         self.fetching_favorites.clear();
         self.picker = None;
+        self.polls = Default::default();
         self.gifs.clear();
         self.profile.set_open(false);
         self.profile_of = None;

@@ -11,7 +11,7 @@ use whatsapp_rust::wacore_binary::JidExt;
 use whatsapp_rust::waproto::protobuf::MessageField;
 use whatsapp_rust::waproto::whatsapp as wa;
 
-use crate::model::{Detail, Kind, Media, Message, Quote};
+use crate::model::{Detail, Kind, Media, Message, Quote, Update};
 
 use super::media::attach;
 use super::protocol::{contacts_message, gif_message, sticker_message, text_message};
@@ -76,13 +76,15 @@ async fn recover(client: &Client, to: &Jid, code_changed: bool, changed: &mut bo
 }
 
 /// Sends one message: its file first, if it has one. Gives the id WhatsApp knows it by, and
-/// where the file went.
+/// where the file went. What else the send taught (a poll's key) goes in `learned`, to follow
+/// the message's new id.
 pub(super) async fn deliver(
     client: &Arc<Client>,
     shared: &Shared,
     chat: &str,
     message: &Message,
     changed: &mut bool,
+    learned: &mut Vec<Update>,
 ) -> Option<(String, Option<Media>)> {
     let to = address(chat)?;
     let mut context = message
@@ -111,7 +113,13 @@ pub(super) async fn deliver(
     };
     let (wire, media) = match (message.kind, &message.media, message.detail.as_deref()) {
         // A poll is always a new one: it needs its own secret for the votes.
-        (Kind::Poll, _, Some(Detail::Poll { options, choose })) => {
+        (
+            Kind::Poll,
+            _,
+            Some(Detail::Poll {
+                options, choose, ..
+            }),
+        ) => {
             let polls = client.polls();
             let poll = || polls.create(to.clone(), &message.text, options, *choose);
             let created = match poll().await {
@@ -130,7 +138,9 @@ pub(super) async fn deliver(
                     return None;
                 }
             };
-            return Some((created.send_result().message_id.to_string(), None));
+            let id = created.send_result().message_id.to_string();
+            learned.push(super::polls::made(chat, &id, &created));
+            return Some((id, None));
         }
         (Kind::Sticker, Some(media), _) => (sticker_message(media, context)?, None),
         // A GIF picked from the chats goes out under the keys it has; a forwarded one, which

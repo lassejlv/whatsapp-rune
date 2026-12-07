@@ -16,6 +16,7 @@ mod files;
 mod mentions;
 mod model;
 mod pictures;
+mod polls;
 mod profile;
 mod qr;
 mod sample;
@@ -115,6 +116,10 @@ fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
     if ev.key == Key::Escape && s.recording.is_some() {
         s.cancel_recording();
+        return true;
+    }
+    if ev.key == Key::Escape && s.polls.form.is_some() {
+        s.close_poll_form();
         return true;
     }
     if ev.key == Key::Escape && s.picker.is_some() {
@@ -854,6 +859,8 @@ mod tests {
         let poll = Detail::Poll {
             options: vec!["Lørdag".into(), "Søndag".into()],
             choose: 1,
+            votes: Vec::new(),
+            key: None,
         };
         let sticker = Media {
             path: "/v/sticker".into(),
@@ -948,6 +955,8 @@ mod tests {
         state.select(ASTRID);
         let mut rt = runtime(state);
         tap(&mut rt, "attach");
+        rt.resolve_popup(Some("files")).expect("the attach menu");
+        settle(&mut rt);
         assert!(rt.file_dialog().is_some(), "attach asks for files");
         rt.resolve_file_dialog_files(Some(vec![photo.clone(), note.clone()]))
             .expect("the dialog answers");

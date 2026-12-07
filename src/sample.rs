@@ -1,9 +1,10 @@
 //! Sample conversations for headless scenes and tests. The running app never loads them.
 
 use crate::model::{
-    Finding, Kind, Link, ME, Media, Menu, Message, Quote, Staged, State, Status, Update,
+    Detail, Finding, Kind, Link, ME, Media, Menu, Message, Quote, Staged, State, Status, Update,
 };
 use crate::pictures::to_base64;
+use crate::polls::{PollKey, Vote};
 use crate::qr;
 use crate::time::Clock;
 
@@ -251,6 +252,20 @@ pub const SCENES: &[Scene] = &[
         if let Some(recording) = &s.recording {
             recording.hear(&speech(12.4));
         }
+    }),
+    ("poll", |s| {
+        open(s, GROUP);
+        with_polls(s);
+    }),
+    ("poll-create", |s| {
+        open(s, ASTRID);
+        s.open_poll_form();
+        if let Some(form) = &mut s.polls.form {
+            form.question = rune::TextEdit::new("Hvornår skal vi se lejligheden?");
+            form.options[0].1 = rune::TextEdit::new("Tirsdag kl. 17");
+            form.options[1].1 = rune::TextEdit::new("Onsdag kl. 16.30");
+        }
+        s.poll_typed();
     }),
     ("call-ringing", |s| {
         open(s, GROUP);
@@ -670,6 +685,69 @@ pub fn linked() -> State {
     }
     s.pictures.wait();
     s
+}
+
+/// Two polls at the end of the group: Mads's, where one may be picked, and one of this
+/// account's, where more may, both with answers.
+fn with_polls(s: &mut State) {
+    let me = "4529384756@s.whatsapp.net";
+    let poll =
+        |creator: &str, options: &[&str], choose: u32, votes: &[(&str, &[u32])]| Detail::Poll {
+            options: options.iter().map(|o| (*o).to_owned()).collect(),
+            choose,
+            votes: votes
+                .iter()
+                .enumerate()
+                .map(|(i, (who, picked))| Vote {
+                    who: (*who).to_owned(),
+                    picked: picked.to_vec(),
+                    at: (NOW - 4 * MIN + i as i64) * 1000,
+                })
+                .collect(),
+            key: Some(PollKey {
+                secret: to_base64(&[5; 32]),
+                creator: creator.to_owned(),
+            }),
+        };
+    let eat = poll(
+        MADS,
+        &["Café Pixie", "Mad & Kaffe", "Hjemme hos mig"],
+        1,
+        &[(MADS, &[1]), (FREJA, &[1]), (SOREN, &[0]), (ME, &[1])],
+    );
+    let days = poll(
+        me,
+        &["Tirsdag", "Torsdag", "Lørdag"],
+        3,
+        &[(MADS, &[0, 2]), (FREJA, &[2]), (ME, &[2])],
+    );
+    let detailed = |detail: Detail, mut m: Message| {
+        m.kind = Kind::Poll;
+        m.detail = Some(Box::new(detail));
+        m
+    };
+    s.apply(Update::History {
+        chat: GROUP.into(),
+        messages: vec![
+            detailed(
+                eat,
+                from(
+                    MADS,
+                    msg("g8", false, "Hvor skal vi spise bagefter?", NOW - 9 * MIN),
+                ),
+            ),
+            detailed(
+                days,
+                msg(
+                    "g9",
+                    true,
+                    "Hvilke dage kan I løbe næste uge?",
+                    NOW - 6 * MIN,
+                ),
+            ),
+        ],
+        earlier: false,
+    });
 }
 
 /// A few stickers and GIFs from a week ago, in the group and with Astrid: what the picker
