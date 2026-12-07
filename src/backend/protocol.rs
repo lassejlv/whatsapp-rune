@@ -32,6 +32,8 @@ pub(super) enum Content {
         id: String,
         emoji: String,
     },
+    /// An answer to a poll, sealed to it.
+    Vote(super::polls::Ballot),
 }
 
 /// The latest time a message may claim: the end of year 9999. Later ones are garbage, and
@@ -92,8 +94,8 @@ macro_rules! stored {
     };
 }
 
-/// Reads a protocol message as something a chat shows. `None` for what it doesn't show:
-/// key exchanges, poll votes and other bookkeeping.
+/// Reads a protocol message as something a chat shows, or a vote in a poll. `None` for what
+/// it doesn't show: key exchanges and other bookkeeping.
 pub(super) fn content(message: &wa::Message) -> Option<Content> {
     use wa::message::protocol_message::Type;
     let m = message.get_base_message();
@@ -117,6 +119,9 @@ pub(super) fn content(message: &wa::Message) -> Option<Content> {
             id: reaction.key.as_option().and_then(|k| k.id.clone())?,
             emoji: reaction.text.clone().unwrap_or_default(),
         });
+    }
+    if let Some(ballot) = super::polls::ballot(m) {
+        return Some(Content::Vote(ballot));
     }
     let caption = || m.get_caption().unwrap_or_default().to_owned();
     let some = |text: &Option<String>| text.clone().unwrap_or_default();
@@ -264,10 +269,16 @@ pub(super) fn content(message: &wa::Message) -> Option<Content> {
             0 => options.len() as u32,
             n => n.min(options.len() as u32),
         };
+        // Its secret and maker are filled in where who sent it is known.
         return detailed(
             Kind::Poll,
             some(&poll.name),
-            Detail::Poll { options, choose },
+            Detail::Poll {
+                options,
+                choose,
+                votes: Vec::new(),
+                key: None,
+            },
         );
     }
     if m.call.is_set() || m.call_log_messsage.is_set() || m.scheduled_call_creation_message.is_set()
@@ -289,6 +300,26 @@ pub(super) fn content(message: &wa::Message) -> Option<Content> {
         media: None,
         detail: None,
     })
+}
+
+/// The addresses a message mentions, from its ContextInfo.mentioned_jid; for an edit, those
+/// of the message it changes to. The text has each as "@" and its user part.
+pub(super) fn mentioned(message: &wa::Message) -> Vec<Jid> {
+    let edited = message
+        .get_base_message()
+        .protocol_message
+        .as_option()
+        .and_then(|p| p.edited_message.as_option());
+    edited
+        .unwrap_or(message)
+        .context_info()
+        .map(|c| {
+            c.mentioned_jid
+                .iter()
+                .filter_map(|j| j.parse().ok())
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// Whether a message arrived marked as passed on from another chat.
@@ -631,6 +662,8 @@ mod tests {
                 Some(Detail::Poll {
                     options: vec!["Lørdag".into(), "Søndag".into(), "Begge".into()],
                     choose: 3,
+                    votes: Vec::new(),
+                    key: None,
                 })
             )
         );
@@ -654,5 +687,34 @@ mod tests {
         assert_eq!(sticker.direct_path.as_deref(), Some(media.path.as_str()));
         assert_eq!(sticker.media_key.as_deref(), Some(&[1u8; 32][..]));
         assert_eq!((sticker.width, sticker.height), (Some(512), Some(512)));
+    }
+
+    #[test]
+    fn mentions_are_read_from_a_message_and_from_an_edit_of_it() {
+        let mut context = wa::ContextInfo::default();
+        context.mentioned_jid = vec![
+            "4526778899@s.whatsapp.net".into(),
+            "88112233445566@lid".into(),
+        ];
+        let wire = text_message("@4526778899 og @88112233445566", Some(context.clone()));
+        let read: Vec<String> = mentioned(&wire).iter().map(|j| j.to_string()).collect();
+        assert_eq!(read, ["4526778899@s.whatsapp.net", "88112233445566@lid"]);
+        assert_eq!(
+            detail_of(&wire).1,
+            "@4526778899 og @88112233445566",
+            "the text keeps the numbers"
+        );
+
+        // An edit's mentions are those of the message it changes to.
+        let mut key = wa::MessageKey::default();
+        key.id = Some("3EB0EDITED".into());
+        let mut protocol = wa::message::ProtocolMessage::default();
+        protocol.r#type = Some(wa::message::protocol_message::Type::MESSAGE_EDIT);
+        protocol.key = MessageField::some(key);
+        protocol.edited_message = MessageField::some(text_message("@4526778899", Some(context)));
+        let mut edit = wa::Message::default();
+        edit.protocol_message = MessageField::some(protocol);
+        assert_eq!(mentioned(&edit).len(), 2);
+        assert!(mentioned(&text_message("Hej", None)).is_empty());
     }
 }

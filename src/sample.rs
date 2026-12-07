@@ -1,9 +1,10 @@
 //! Sample conversations for headless scenes and tests. The running app never loads them.
 
 use crate::model::{
-    Finding, Kind, Link, ME, Media, Menu, Message, Quote, Staged, State, Status, Update,
+    Detail, Finding, Kind, Link, ME, Media, Menu, Message, Quote, Staged, State, Status, Update,
 };
 use crate::pictures::to_base64;
+use crate::polls::{PollKey, Vote};
 use crate::qr;
 use crate::time::Clock;
 
@@ -231,6 +232,19 @@ pub const SCENES: &[Scene] = &[
         s.settings.text_size = crate::settings::TextSize::Small;
         s.settings.density = crate::settings::Density::Compact;
     }),
+    ("mention-suggest", |s| {
+        open(s, GROUP);
+        s.draft = rune::TextEdit::new("Tager @Freja Lund og @");
+        s.draft.set_marks(vec![rune::MarkRange::new(
+            6..17,
+            rune::Mark::Pill(FREJA.into()),
+        )]);
+        s.draft.focused = true;
+    }),
+    ("mentions", |s| {
+        open(s, GROUP);
+        with_mentions(s);
+    }),
     ("stickers", |s| {
         open(s, GROUP);
         *s = with_stickers(std::mem::replace(s, State::new()));
@@ -265,6 +279,39 @@ pub const SCENES: &[Scene] = &[
             .expect("a sticker");
         s.send_pick(Kind::Sticker, &sun);
         ready(s);
+    }),
+    ("recording", |s| {
+        open(s, ASTRID);
+        s.start_recording();
+        if let Some(recording) = &s.recording {
+            recording.hear(&speech(12.4));
+        }
+    }),
+    ("poll", |s| {
+        open(s, GROUP);
+        with_polls(s);
+    }),
+    ("poll-create", |s| {
+        open(s, ASTRID);
+        s.open_poll_form();
+        if let Some(form) = &mut s.polls.form {
+            form.question = rune::TextEdit::new("Hvornår skal vi se lejligheden?");
+            form.options[0].1 = rune::TextEdit::new("Tirsdag kl. 17");
+            form.options[1].1 = rune::TextEdit::new("Onsdag kl. 16.30");
+        }
+        s.poll_typed();
+    }),
+    ("status", |s| {
+        open(s, ASTRID);
+        *s = with_stories(std::mem::replace(s, State::new()));
+        s.open_status();
+    }),
+    ("status-view", |s| {
+        open(s, ASTRID);
+        *s = with_stories(std::mem::replace(s, State::new()));
+        s.open_status();
+        s.view_story(ASTRID);
+        s.wait_stories();
     }),
     ("call-ringing", |s| {
         open(s, GROUP);
@@ -426,6 +473,25 @@ fn with_members(s: &mut State) {
             },
         },
     ]);
+}
+
+/// Someone speaking, for a voice message: mono at 16 kHz, `secs` long. Syllables of a low voice
+/// swell and fade at uneven strengths, with a breath between phrases. The same every time.
+pub fn speech(secs: f32) -> Vec<i16> {
+    use std::f32::consts::TAU;
+    const RATE: f32 = 16_000.0;
+    (0..(secs * RATE) as usize)
+        .map(|i| {
+            let t = i as f32 / RATE;
+            let syllable = (t * 4.4) as u32;
+            // How strongly each syllable is said, from a hash of its number.
+            let stress = (syllable.wrapping_mul(2_654_435_761) >> 24) as f32 / 255.0;
+            let swell = (t * 4.4 * std::f32::consts::PI).sin().abs();
+            let breath = if t % 3.1 > 2.6 { 0.04 } else { 1.0 };
+            let voice = (t * TAU * 165.0).sin() + 0.5 * (t * TAU * 330.0).sin();
+            (voice * swell * swell * breath * (0.1 + 0.9 * stress * stress) * 9_000.0) as i16
+        })
+        .collect()
 }
 
 /// A linked account with `chat` open and its pictures decoded.
@@ -717,6 +783,239 @@ pub fn linked() -> State {
     s
 }
 
+/// Two polls at the end of the group: Mads's, where one may be picked, and one of this
+/// account's, where more may, both with answers.
+fn with_polls(s: &mut State) {
+    let me = "4529384756@s.whatsapp.net";
+    let poll =
+        |creator: &str, options: &[&str], choose: u32, votes: &[(&str, &[u32])]| Detail::Poll {
+            options: options.iter().map(|o| (*o).to_owned()).collect(),
+            choose,
+            votes: votes
+                .iter()
+                .enumerate()
+                .map(|(i, (who, picked))| Vote {
+                    who: (*who).to_owned(),
+                    picked: picked.to_vec(),
+                    at: (NOW - 4 * MIN + i as i64) * 1000,
+                })
+                .collect(),
+            key: Some(PollKey {
+                secret: to_base64(&[5; 32]),
+                creator: creator.to_owned(),
+            }),
+        };
+    let eat = poll(
+        MADS,
+        &["Café Pixie", "Mad & Kaffe", "Hjemme hos mig"],
+        1,
+        &[(MADS, &[1]), (FREJA, &[1]), (SOREN, &[0]), (ME, &[1])],
+    );
+    let days = poll(
+        me,
+        &["Tirsdag", "Torsdag", "Lørdag"],
+        3,
+        &[(MADS, &[0, 2]), (FREJA, &[2]), (ME, &[2])],
+    );
+    let detailed = |detail: Detail, mut m: Message| {
+        m.kind = Kind::Poll;
+        m.detail = Some(Box::new(detail));
+        m
+    };
+    s.apply(Update::History {
+        chat: GROUP.into(),
+        messages: vec![
+            detailed(
+                eat,
+                from(
+                    MADS,
+                    msg("g8", false, "Hvor skal vi spise bagefter?", NOW - 9 * MIN),
+                ),
+            ),
+            detailed(
+                days,
+                msg(
+                    "g9",
+                    true,
+                    "Hvilke dage kan I løbe næste uge?",
+                    NOW - 6 * MIN,
+                ),
+            ),
+        ],
+        earlier: false,
+    });
+}
+
+/// Status updates from the last day: Astrid's morning photo and a text after one already
+/// viewed, Mads's text and Søren's video not viewed yet; Freja's and Mor's viewed.
+pub fn with_stories(mut s: State) -> State {
+    use crate::status::{Change, Font, Story};
+    let post = |who: &str, story: Story| {
+        Update::Story(Change::Posted {
+            who: who.into(),
+            story,
+        })
+    };
+    let photo = |id: &str, ago: i64, w: u32, h: u32, picture: Vec<u8>, caption: &str| Story {
+        id: id.into(),
+        ts: NOW - ago,
+        kind: Kind::Photo,
+        text: caption.into(),
+        media: Some(Media {
+            w,
+            h,
+            mime: "image/jpeg".into(),
+            thumb: Some(to_base64(&picture)),
+            ..Media::default()
+        }),
+        ..Story::default()
+    };
+    let written = |id: &str, ago: i64, words: &str, background: u32, font: Font| Story {
+        id: id.into(),
+        ts: NOW - ago,
+        kind: Kind::Text,
+        text: words.into(),
+        background: Some(background),
+        font,
+        ..Story::default()
+    };
+    let mut video = photo(
+        "so1",
+        3 * HOUR + 10 * MIN,
+        1280,
+        960,
+        field(),
+        "Første tur i år",
+    );
+    video.kind = Kind::Video;
+    if let Some(media) = video.media.as_mut() {
+        media.secs = 12;
+        media.mime = "video/mp4".into();
+    }
+    s.apply_all([
+        post(
+            ASTRID,
+            written(
+                "as0",
+                55 * MIN,
+                "Kaffe på altanen før alle vågner",
+                0xFF6B5A4A,
+                Font::Plain,
+            ),
+        ),
+        post(
+            ASTRID,
+            photo(
+                "as1",
+                40 * MIN,
+                720,
+                1280,
+                harbour(),
+                "Havnen i morges, helt stille",
+            ),
+        ),
+        post(
+            ASTRID,
+            written(
+                "as2",
+                18 * MIN,
+                "Hvem vil med på loppemarked på lørdag?",
+                0xFF3E5C4A,
+                Font::Plain,
+            ),
+        ),
+        post(
+            MADS,
+            written(
+                "ma1",
+                2 * HOUR,
+                "12 km rundt om søerne. Benene kan mærke det",
+                0xFF8C5A3C,
+                Font::Bold,
+            ),
+        ),
+        post(SOREN, video),
+        post(
+            FREJA,
+            written(
+                "fr1",
+                5 * HOUR,
+                "Første frost i haven",
+                0xFF4A5560,
+                Font::Plain,
+            ),
+        ),
+        post(
+            MOR,
+            written(
+                "mo1",
+                9 * HOUR,
+                "Husk at ringe til farmor på søndag",
+                0xFF5B5148,
+                Font::Script,
+            ),
+        ),
+        Update::Story(Change::Seen {
+            ids: vec!["as0".into(), "fr1".into(), "mo1".into()],
+        }),
+    ]);
+    s
+}
+
+/// A harbour at dawn: one sailboat on still water, for a status photo.
+fn harbour() -> Vec<u8> {
+    jpeg(720, 1280, |x, y| {
+        let horizon = 760.0;
+        let sun = (x - 470.0).hypot(y - 610.0) < 70.0;
+        let hull = y > 700.0
+            && y < 742.0
+            && x > 230.0 + (y - 700.0) * 0.5
+            && x < 470.0 - (y - 700.0) * 0.5;
+        let mast = (x - 340.0).abs() < 3.0 && y > 380.0 && y < 700.0;
+        let sail = y > 400.0 && y < 690.0 && x > 346.0 && x < 346.0 + (y - 400.0) * 0.42;
+        let jib = y > 440.0 && y < 690.0 && x < 334.0 && x > 334.0 - (y - 440.0) * 0.3;
+        let ripple = y > horizon
+            && ((y - horizon) / 9.0).sin().abs() < 0.12
+            && ((x / 40.0) + y / 23.0).sin() > 0.6;
+        let t = y / horizon;
+        if mast || hull {
+            [40, 44, 50]
+        } else if sail || jib {
+            [244, 240, 232]
+        } else if sun {
+            [250, 228, 190]
+        } else if y < horizon {
+            let lerp = |a: f32, b: f32| (a + (b - a) * t) as u8;
+            [lerp(176.0, 238.0), lerp(196.0, 206.0), lerp(214.0, 186.0)]
+        } else if ripple {
+            [196, 186, 172]
+        } else {
+            let d = ((y - horizon) / (1280.0 - horizon)).min(1.0);
+            let lerp = |a: f32, b: f32| (a + (b - a) * d) as u8;
+            [lerp(150.0, 52.0), lerp(160.0, 84.0), lerp(170.0, 104.0)]
+        }
+    })
+}
+
+/// A field with one tree, for a status photo.
+fn field() -> Vec<u8> {
+    jpeg(1280, 960, |x, y| {
+        let crown = (x - 820.0).hypot((y - 430.0) * 1.2) < 150.0;
+        let trunk = (x - 820.0).abs() < 14.0 && y > 500.0 && y < 640.0;
+        let hill = 600.0 + 40.0 * (x / 300.0).sin();
+        if crown {
+            [62, 96, 66]
+        } else if trunk {
+            [74, 60, 48]
+        } else if y > hill {
+            let row = ((y - hill) / 18.0) as i32 % 2 == 0;
+            if row { [158, 170, 92] } else { [146, 160, 84] }
+        } else {
+            [214, 226, 232]
+        }
+    })
+}
+
 /// A few stickers and GIFs from a week ago, in the group and with Astrid: what the picker
 /// offers. They sit below everything else in their chats, so the chats read as before.
 pub fn with_stickers(mut s: State) -> State {
@@ -799,6 +1098,90 @@ pub fn with_stickers(mut s: State) -> State {
         ),
     ]);
     s
+}
+
+/// Mentions in the running group, of this account and of others, and a muted group whose
+/// unread message mentions this account.
+fn with_mentions(s: &mut State) {
+    const MINE: &str = "4529384756@s.whatsapp.net";
+    const STAIRS: &str = "120363055512340000@g.us";
+    let mentioning = |ids: &[&str], mut m: Message| {
+        m.mentions = ids.iter().map(|id| (*id).to_owned()).collect();
+        m
+    };
+    let m = |chat: &str, message: Message| Update::History {
+        chat: chat.into(),
+        messages: vec![message],
+        earlier: false,
+    };
+    s.apply_all([
+        m(
+            GROUP,
+            mentioning(
+                &[MINE],
+                from(
+                    MADS,
+                    msg(
+                        "gm1",
+                        false,
+                        "@4529384756 tager du kaffen med på søndag?",
+                        NOW - 9 * MIN,
+                    ),
+                ),
+            ),
+        ),
+        m(
+            GROUP,
+            mentioning(
+                &[SOREN],
+                from(
+                    FREJA,
+                    msg(
+                        "gm2",
+                        false,
+                        "Og @4531445566, kom forbi caféen bagefter. Vi sidder ved vinduet",
+                        NOW - 6 * MIN,
+                    ),
+                ),
+            ),
+        ),
+        m(
+            GROUP,
+            mentioning(
+                &[MADS, FREJA],
+                msg(
+                    "gm3",
+                    true,
+                    "Klart. @4526778899 @4528901234 skal I have noget med?",
+                    NOW - 4 * MIN,
+                ),
+            ),
+        ),
+        Update::Chat {
+            id: STAIRS.into(),
+            name: Some("Opgang 48".into()),
+            unread: None,
+        },
+        Update::Mute {
+            id: STAIRS.into(),
+            until: i64::MAX,
+        },
+        Update::Message {
+            chat: STAIRS.into(),
+            message: mentioning(
+                &[MINE],
+                from(
+                    BJORK,
+                    msg(
+                        "o1",
+                        false,
+                        "@4529384756 din pakke står hos mig på 2. sal",
+                        NOW - 20 * MIN,
+                    ),
+                ),
+            ),
+        },
+    ]);
 }
 
 #[derive(Clone, Copy)]

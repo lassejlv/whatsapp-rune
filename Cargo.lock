@@ -7331,6 +7331,7 @@ dependencies = [
  "image",
  "nokhwa",
  "openh264",
+ "opus",
  "qrcode",
  "rune",
  "rune-kit",

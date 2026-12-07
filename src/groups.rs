@@ -1412,6 +1412,22 @@ mod tests {
     }
 
     #[test]
+    fn mentions_offer_everyone_in_the_group_not_only_who_wrote() {
+        let mut state = linked();
+        with_members(&mut state, Role::Member, false);
+        state.select(GROUP);
+        state.draft = TextEdit::new("Hej @hol");
+        assert_eq!(
+            state.suggestions(),
+            vec![ASTRID.to_owned()],
+            "Astrid never wrote here"
+        );
+        state.draft = TextEdit::new("@");
+        let all = state.suggestions();
+        assert!(all.contains(&MADS.to_owned()) && !all.iter().any(|id| state.is_me(id)));
+    }
+
+    #[test]
     fn listing_names() {
         let names = |n: usize| (1..=n).map(|i| format!("P{i}")).collect::<Vec<_>>();
         assert_eq!(listed(&names(1)), "P1");

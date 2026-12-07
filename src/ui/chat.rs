@@ -353,7 +353,7 @@ fn line(
     let mine = m.from_me;
     let compact = s.settings.density == Density::Compact;
     let who = s.author(mine, m.sender.as_deref(), chat);
-    let mut said = format!("{who}: {}, {}", m.preview(), s.time(m.ts));
+    let mut said = format!("{who}: {}, {}", s.preview_of(m), s.time(m.ts));
     if mine {
         said.push_str(&format!(", {}", status_words(m.status)));
     }
@@ -491,8 +491,11 @@ fn bubble(s: &State, chat: &Chat, m: &Message, starts: bool, ends: bool, t: &The
     } else {
         t.text
     };
-    let caption = !m.text.is_empty();
+    // A poll draws its question itself.
+    let mut poll = super::poll::bubble(s, m, t, meta(s, m, t, false));
+    let caption = !m.text.is_empty() && poll.is_none();
     match (m.kind, media) {
+        (Kind::Poll, _) if poll.is_some() => b = b.children(poll.take()),
         (Kind::Photo | Kind::Video | Kind::Sticker, Some(media)) => {
             let over = (!caption && !sticker).then(|| meta(s, m, t, true));
             b = b.child(picture(s, chat, m, media, t, over));
@@ -539,7 +542,7 @@ fn bubble(s: &State, chat: &Chat, m: &Message, starts: bool, ends: bool, t: &The
     }
     if caption {
         b = b.child(inset(
-            text(m.text.clone())
+            super::mentions::words(s, m, t)
                 .key("text")
                 .font(t.font(size, 400.0).lh(line_height))
                 .color(ink)
@@ -567,7 +570,10 @@ fn quoted(s: &State, chat: &Chat, quote: &Quote, t: &Theme) -> El {
     row()
         .key("quote")
         .role("button")
-        .label(format!("In reply to {author}: {}", quote.preview()))
+        .label(format!(
+            "In reply to {author}: {}",
+            s.quote_words(chat, quote)
+        ))
         .min_w(120.0)
         .max_w(420.0)
         .gap(8.0)
@@ -593,7 +599,7 @@ fn quoted(s: &State, chat: &Chat, quote: &Quote, t: &Theme) -> El {
                         .max_lines(1),
                 )
                 .child(
-                    text(quote.preview())
+                    text(s.quote_words(chat, quote))
                         .font(t.font(13.0, 400.0))
                         .color(t.text_2)
                         .max_lines(1),
@@ -1001,7 +1007,7 @@ fn menu(s: &mut State, id: &str, at: PointerPress, tx: &mut Tx) {
     if items.entries().is_empty() {
         return;
     }
-    let (id, words) = (id.to_owned(), m.text.clone());
+    let (id, words) = (id.to_owned(), s.named(m).0);
     tx.popup_menu(
         items,
         at,
@@ -1044,7 +1050,13 @@ fn menu(s: &mut State, id: &str, at: PointerPress, tx: &mut Tx) {
 }
 
 /// A small round control inside the composer: attach, or the close on a strip.
-fn quiet_button(t: &Theme, key: &str, label: &str, glyph: &'static rune::Icon, size: f32) -> El {
+pub(super) fn quiet_button(
+    t: &Theme,
+    key: &str,
+    label: &str,
+    glyph: &'static rune::Icon,
+    size: f32,
+) -> El {
     t.k.interactive(
         row()
             .key(key.to_owned())
@@ -1061,7 +1073,13 @@ fn quiet_button(t: &Theme, key: &str, label: &str, glyph: &'static rune::Icon, s
 /// What the draft answers, above the field.
 fn replying(s: &State, chat: &Chat, m: &Message, t: &Theme) -> El {
     let author = s.author(m.from_me, m.sender.as_deref(), chat);
-    strip(t, "replying", format!("Replying to {author}"), m.preview()).child(
+    strip(
+        t,
+        "replying",
+        format!("Replying to {author}"),
+        s.preview_of(m),
+    )
+    .child(
         quiet_button(t, "reply-cancel", "Cancel reply", &parts::X, 26.0)
             .on_press(|s: &mut State| s.replying = None),
     )
@@ -1174,7 +1192,7 @@ fn composer(s: &State, chat: &Chat, t: &Theme) -> El {
     let k = &t.k;
     let editing_now = s.editing.is_some();
     let ready = !s.draft.text.trim().is_empty() || (!editing_now && !s.staged.is_empty());
-    let field = TextArea::new(&s.draft)
+    let field = super::mentions::field(TextArea::new(&s.draft), t)
         .plain()
         .placeholder("Message")
         .label(format!("Message {}", s.chat_name(chat)))
@@ -1182,7 +1200,10 @@ fn composer(s: &State, chat: &Chat, t: &Theme) -> El {
         .width(None)
         .return_inserts_newline(!s.settings.enter_sends)
         .on_edit(|s: &mut State| &mut s.draft)
-        .on_change(|s: &mut State, _: &mut Tx| s.typed())
+        .on_change(|s: &mut State, _: &mut Tx| {
+            s.typed();
+            s.mention_typed();
+        })
         .on_input_paste(|s: &mut State, content, _: &mut Tx| s.paste(content))
         .on_key(|s: &mut State, ev: &rune::KeyEvent, _: &mut Tx| {
             // Escape lets go of the edit or the reply before it leaves the field.
@@ -1217,19 +1238,28 @@ fn composer(s: &State, chat: &Chat, t: &Theme) -> El {
         };
     });
 
-    let attach = quiet_button(t, "attach", "Attach files", &parts::PAPERCLIP, 30.0).on_press_tx(
-        |_: &mut State, tx: &mut Tx| {
-            let options = FileDialogOptions {
-                title: "Send files".into(),
-                ..Default::default()
-            };
-            tx.open_files(options, |s: &mut State, picked, _: &mut Tx| {
-                if let Ok(Some(files)) = picked {
-                    s.stage(&files);
-                }
-            });
-        },
-    );
+    // Attach offers files, or a poll.
+    let attach = quiet_button(
+        t,
+        "attach",
+        "Attach files or a poll",
+        &parts::PAPERCLIP,
+        30.0,
+    )
+    .on_press_tx(|_: &mut State, tx: &mut Tx| {
+        let menu = PopupMenu::new()
+            .item(PopupItem::new("files", "Photos and files"))
+            .item(PopupItem::new("poll", "Poll"));
+        tx.popup_menu(
+            menu,
+            "attach",
+            |s: &mut State, picked, tx: &mut Tx| match picked {
+                Some("files") => pick_files(tx),
+                Some("poll") => s.open_poll_form(),
+                _ => {}
+            },
+        );
+    });
 
     // The send button is the screen's one primary action: stone when there is something to send.
     let mut send = row()
@@ -1267,6 +1297,10 @@ fn composer(s: &State, chat: &Chat, t: &Theme) -> El {
     } else {
         send = send.fill(t.hover).disabled(true);
     }
+    // While the field is empty, its place records a voice message instead.
+    if s.draft.text.is_empty() && s.staged.is_empty() && !editing_now {
+        send = super::record::mic(s, t);
+    }
 
     let mut card = col()
         .key("composer")
@@ -1297,11 +1331,13 @@ fn composer(s: &State, chat: &Chat, t: &Theme) -> El {
                 .child(stickers),
         );
     }
-    card = card.child(
-        field_row
+    // While a voice message records, its row stands in for the field.
+    card = card.child(match s.recording_here() {
+        Some(recording) => super::record::recording(recording, t),
+        None => field_row
             .child(col().grow(1.0).min_w(0.0).child(field))
             .child(col().pb(1.0).pl(2.0).child(send)),
-    );
+    });
     let mut area = col()
         .key("composer-area")
         .w_full()
@@ -1311,7 +1347,23 @@ fn composer(s: &State, chat: &Chat, t: &Theme) -> El {
     if let Some(tab) = s.picker.filter(|_| !editing_now) {
         area = area.child(super::picker::picker(s, t, tab));
     }
+    if !editing_now {
+        area = area.children(super::poll::form(s, t));
+    }
     area.child(card)
+}
+
+/// Asks for files to send with the next message.
+fn pick_files(tx: &mut Tx) {
+    let options = FileDialogOptions {
+        title: "Send files".into(),
+        ..Default::default()
+    };
+    tx.open_files(options, |s: &mut State, picked, _: &mut Tx| {
+        if let Ok(Some(files)) = picked {
+            s.stage(&files);
+        }
+    });
 }
 
 #[cfg(test)]

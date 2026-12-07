@@ -18,8 +18,8 @@ use crate::store::Store;
 
 use super::media::remove_pasted;
 use super::presence::show_presence;
-use super::protocol::{sticker_action, text_message};
-use super::send::{address, deliver};
+use super::protocol::sticker_action;
+use super::send::{address, deliver, edit_body};
 use super::{Command, FILE_TIMEOUT, Shared, Typed, emit, note, now};
 
 /// How long a send or a receipt may take before it counts as failed.
@@ -50,9 +50,17 @@ pub(super) async fn carry_out(
                 };
                 let source = message.media.as_ref().and_then(|m| m.file.clone());
                 let mut changed = false;
+                let mut learned = Vec::new();
                 let sent = timeout(
                     limit,
-                    deliver(&client, &shared, &chat, &message, &mut changed),
+                    deliver(
+                        &client,
+                        &shared,
+                        &chat,
+                        &message,
+                        &mut changed,
+                        &mut learned,
+                    ),
                 )
                 .await
                 .ok()
@@ -82,6 +90,7 @@ pub(super) async fn carry_out(
                             id,
                             ts: now(),
                         });
+                        updates.append(&mut learned);
                         replaced.then_some(source).flatten()
                     }
                     None => {
@@ -127,7 +136,12 @@ pub(super) async fn carry_out(
                     .map(|jid| jid.to_string());
                 let _ = timeout(SEND_TIMEOUT, client.send_reaction_raw(to, key, &emoji)).await;
             }
-            Command::Edit { chat, id, text } => {
+            Command::Edit {
+                chat,
+                id,
+                text,
+                mentions,
+            } => {
                 // The UI already shows the new text; the log has to agree after a relaunch.
                 store.append(vec![Update::Edited {
                     chat: chat.clone(),
@@ -139,7 +153,7 @@ pub(super) async fn carry_out(
                 let Some(to) = address(&chat) else {
                     continue;
                 };
-                let body = text_message(&text, None);
+                let body = edit_body(&client, &to, &text, &mentions).await;
                 let edit = client.edit_message_raw(to, id, body, EditOptions::default());
                 if !matches!(timeout(SEND_TIMEOUT, edit).await, Ok(Ok(_))) {
                     note("edit failed");
@@ -264,9 +278,24 @@ pub(super) async fn carry_out(
                 let _ = timeout(SEND_TIMEOUT, client.logout()).await;
                 shared.logged_out.notify_one();
             }
+            Command::Vote {
+                chat,
+                id,
+                key,
+                picked,
+                names,
+                at,
+            } => {
+                let vote =
+                    super::polls::vote(&client, &store, (chat, id), key, (picked, names), at);
+                if !matches!(timeout(SEND_TIMEOUT, vote).await, Ok(true)) {
+                    note("vote failed");
+                }
+            }
             // These never wait behind a send: the session routes them elsewhere.
             Command::Fetch { .. }
             | Command::FetchFavorite { .. }
+            | Command::Story(_)
             | Command::Call { .. }
             | Command::AnswerCall { .. }
             | Command::DeclineCall { .. }
@@ -277,7 +306,8 @@ pub(super) async fn carry_out(
             | Command::Find { .. }
             | Command::Earlier { .. }
             | Command::Group(_)
-            | Command::Avatar { .. } => {}
+            | Command::Avatar { .. }
+            | Command::OpenVotes { .. } => {}
         }
     }
 }

@@ -234,6 +234,7 @@ fn search(s: &State, t: &Theme) -> El {
                     .grow(1.0)
                     .min_w(0.0),
             )
+            .child(super::status::sidebar_button(s, t))
             .child(new);
     }
     TextInput::new(&s.search)
@@ -284,13 +285,13 @@ fn chat_row(s: &State, chat: &Chat, t: &Theme) -> El {
     let (preview, mark) = match (&chat.typing, last) {
         (Some((who, _)), _) if chat.is_group() => (format!("{} is typing", s.person(who)), None),
         (Some(_), _) => ("Typing".to_owned(), None),
-        (None, Some(m)) if m.from_me => (m.preview(), Some(m.status)),
+        (None, Some(m)) if m.from_me => (s.preview_of(m), Some(m.status)),
         (None, Some(m)) => match &m.sender {
             Some(sender) if chat.is_group() => (
-                format!("{}: {}", first_name(&s.person(sender)), m.preview()),
+                format!("{}: {}", first_name(&s.person(sender)), s.preview_of(m)),
                 None,
             ),
-            _ => (m.preview(), None),
+            _ => (s.preview_of(m), None),
         },
         // Nothing said yet, as in a group just made: what happened in it.
         (None, None) => (
@@ -308,6 +309,10 @@ fn chat_row(s: &State, chat: &Chat, t: &Theme) -> El {
     let mut said = format!("{name}, {preview}, {time}");
     if unread {
         said.push_str(&format!(", {} unread", chat.unread));
+    }
+    let mentioned = unread && s.unread_mention(chat);
+    if mentioned {
+        said.push_str(", mentions you");
     }
     if chat.is_pinned() {
         said.push_str(", pinned");
@@ -354,6 +359,9 @@ fn chat_row(s: &State, chat: &Chat, t: &Theme) -> El {
             .shrink()
             .min_w(0.0),
     );
+    if mentioned {
+        line2 = line2.child(super::mentions::mark(t));
+    }
     if unread {
         let count = if chat.unread > 99 {
             "99+".to_owned()
