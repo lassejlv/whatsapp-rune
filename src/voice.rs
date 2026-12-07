@@ -143,6 +143,8 @@ impl State {
             quote,
             ..Message::default()
         };
+        // In a chat whose messages disappear, so does this one.
+        let message = self.timed(&chat, message);
         self.apply(Update::Message {
             chat: chat.clone(),
             message: message.clone(),
@@ -328,6 +330,7 @@ mod tests {
             w: 0,
             h: 0,
             temporary: false,
+            view_once: false,
         });
         state.start_recording();
         assert!(state.recording.is_none(), "files wait");

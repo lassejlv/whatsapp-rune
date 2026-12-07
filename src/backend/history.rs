@@ -131,6 +131,7 @@ impl Session {
                     };
                     reactions.extend(who.map(|who| (who, emoji)));
                 }
+                let ephemeral = super::ephemeral::of(message, kind, media.as_ref());
                 messages.push(Message {
                     id,
                     from_me,
@@ -147,6 +148,7 @@ impl Session {
                     forwarded: forwarded(message),
                     detail,
                     mentions,
+                    ephemeral,
                 });
             }
 
@@ -183,6 +185,13 @@ impl Session {
                 updates.push(Update::Pin {
                     id: chat.clone(),
                     at: i64::from(at),
+                });
+            }
+            if let Some(secs) = conversation.ephemeral_expiration {
+                updates.push(Update::Timer {
+                    chat: chat.clone(),
+                    secs,
+                    change: None,
                 });
             }
             if conversation.archived == Some(true) {

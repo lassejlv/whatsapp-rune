@@ -6,6 +6,7 @@ pub mod audio;
 mod avatars;
 mod calls;
 mod connection;
+mod ephemeral;
 mod history;
 mod incoming;
 mod media;
@@ -151,6 +152,18 @@ pub enum Command {
     /// Mute this side of the call in progress, or unmute it.
     MuteCall {
         muted: bool,
+    },
+    /// Set a chat's disappearing-messages timer, in seconds (0 for off). The window shows it
+    /// already, with `change`; `was` is what it goes back to if WhatsApp refuses.
+    SetTimer {
+        chat: String,
+        secs: u32,
+        was: u32,
+        change: crate::ephemeral::Change,
+    },
+    /// Ask a group's timer, and whether this account may change it.
+    AskTimer {
+        chat: String,
     },
     /// Show the account as online, or stop.
     Presence {

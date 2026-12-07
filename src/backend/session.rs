@@ -94,6 +94,10 @@ impl Session {
                     .spawn(earlier(client, handle, shared, (chat, id, from_me, ts)));
             }
             Command::Avatar { id } => self.want(id, false),
+            Command::AskTimer { chat } => {
+                self.shared
+                    .spawn(super::ephemeral::ask(client, handle, chat));
+            }
             Command::Call { chat, audio, video } => {
                 let shared = self.shared.clone();
                 self.shared
@@ -302,6 +306,14 @@ impl Session {
                         name: Some(subject.clone()),
                         unread: None,
                     }]);
+                }
+                if let Some(timer) = self.group_timer(group).await {
+                    self.emit(vec![timer]);
+                }
+            }
+            Event::UndecryptableMessage(notice) => {
+                if let Some(once) = self.view_once_elsewhere(notice).await {
+                    self.emit(vec![once]);
                 }
             }
             Event::MuteUpdate(mute) => {
