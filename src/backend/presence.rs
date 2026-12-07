@@ -1,5 +1,5 @@
-//! What the other side sees of this account: that it is typing in a chat, and whether it is
-//! online.
+//! What the other side sees of this account: that it is typing or recording a voice message in
+//! a chat, and whether it is online.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -15,18 +15,31 @@ use super::{Shared, Typed};
 /// this long without a change.
 const TYPING_EVERY: Duration = Duration::from_secs(5);
 const TYPING_IDLE: Duration = Duration::from_secs(6);
+/// "Recording audio" is taken back after this long unless the window says it again, which it
+/// does every ten seconds while it records.
+const RECORDING_IDLE: Duration = Duration::from_secs(25);
 
-/// Tells the other side when this account is typing: said once, repeated while the draft
-/// keeps changing, and taken back when it rests.
+/// What the other side was last told about one chat.
+struct Saying {
+    to: Jid,
+    /// When it was said.
+    said: Instant,
+    /// When it is taken back unless said again.
+    lapse: Instant,
+    /// "Recording audio" rather than "typing".
+    recording: bool,
+}
+
+/// Tells the other side when this account is typing or recording a voice message: said once,
+/// repeated while it goes on, and taken back when it rests or ends.
 pub(super) async fn typing(
     client: Arc<Client>,
     shared: Arc<Shared>,
     mut typed: UnboundedReceiver<Typed>,
 ) {
-    // The chat being typed in, when "typing" was last said, and when it lapses.
-    let mut current: Option<(Jid, Instant, Instant)> = None;
+    let mut current: Option<Saying> = None;
     loop {
-        let lapse = current.as_ref().map(|c| c.2);
+        let lapse = current.as_ref().map(|c| c.lapse);
         tokio::select! {
             typed = typed.recv() => match typed {
                 None => return,
@@ -35,16 +48,32 @@ pub(super) async fn typing(
                     let Some(to) = shared.wire(&chat) else { continue };
                     let now = Instant::now();
                     let said = match &current {
-                        Some((at, said, _)) if *at == to && now.duration_since(*said) < TYPING_EVERY => *said,
+                        Some(c) if c.to == to && !c.recording && now.duration_since(c.said) < TYPING_EVERY => c.said,
                         _ => {
-                            if let Some((old, ..)) = current.take().filter(|c| c.0 != to) {
-                                let _ = client.chatstate().send_paused(&old).await;
+                            if let Some(old) = current.take().filter(|c| c.to != to) {
+                                let _ = client.chatstate().send_paused(&old.to).await;
                             }
                             let _ = client.chatstate().send_composing(&to).await;
                             now
                         }
                     };
-                    current = Some((to, said, now + TYPING_IDLE));
+                    current = Some(Saying { to, said, lapse: now + TYPING_IDLE, recording: false });
+                }
+                Some(Typed::Recording(chat)) => {
+                    let Some(to) = shared.wire(&chat) else { continue };
+                    if let Some(old) = current.take().filter(|c| c.to != to) {
+                        let _ = client.chatstate().send_paused(&old.to).await;
+                    }
+                    let _ = client.chatstate().send_recording(&to).await;
+                    let now = Instant::now();
+                    current = Some(Saying { to, said: now, lapse: now + RECORDING_IDLE, recording: true });
+                }
+                Some(Typed::Stopped(chat)) => {
+                    let Some(to) = shared.wire(&chat) else { continue };
+                    if current.as_ref().is_some_and(|c| c.to == to) {
+                        current = None;
+                    }
+                    let _ = client.chatstate().send_paused(&to).await;
                 }
             },
             _ = async {
@@ -53,8 +82,8 @@ pub(super) async fn typing(
                     None => std::future::pending().await,
                 }
             } => {
-                if let Some((to, ..)) = current.take() {
-                    let _ = client.chatstate().send_paused(&to).await;
+                if let Some(old) = current.take() {
+                    let _ = client.chatstate().send_paused(&old.to).await;
                 }
             }
         }

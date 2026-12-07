@@ -283,6 +283,10 @@ fn chat_row(s: &State, chat: &Chat, t: &Theme) -> El {
     let last = chat.last_said();
 
     let (preview, mark) = match (&chat.typing, last) {
+        (Some((who, _)), _) if chat.is_group() && chat.voice => {
+            (format!("{} is recording audio…", s.person(who)), None)
+        }
+        (Some(_), _) if chat.voice => ("Recording audio…".to_owned(), None),
         (Some((who, _)), _) if chat.is_group() => (format!("{} is typing", s.person(who)), None),
         (Some(_), _) => ("Typing".to_owned(), None),
         (None, Some(m)) if m.from_me => (s.preview_of(m), Some(m.status)),

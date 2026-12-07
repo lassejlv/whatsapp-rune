@@ -23,7 +23,7 @@ mod worker;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -81,6 +81,12 @@ pub enum Command {
     /// The draft in this chat changed.
     Typing {
         chat: String,
+    },
+    /// A voice message is being recorded in this chat: said when it starts and again every
+    /// few seconds while it goes on; or (`on: false`) the recording was sent or let go.
+    Recording {
+        chat: String,
+        on: bool,
     },
     /// Is this phone number on WhatsApp?
     Find {
@@ -197,6 +203,13 @@ impl Backend {
     pub fn send(&self, command: Command) {
         let _ = self.tx.send(command);
     }
+
+    /// A connection that only keeps what it is asked, for tests to read.
+    #[cfg(test)]
+    pub fn capture() -> (Backend, mpsc::UnboundedReceiver<Command>) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        (Backend { tx }, rx)
+    }
 }
 
 /// How long sending or fetching a file may take.
@@ -285,6 +298,11 @@ struct Shared {
     jobs: Mutex<JoinSet<()>>,
     /// The offers ringing here and the call in progress.
     calls: Mutex<calls::Calls>,
+    /// How many events WhatsApp reported this session, and how many the session has handled:
+    /// work beside the session waits for the second to reach the first (see
+    /// `status::reload_contacts`).
+    reported: Arc<AtomicU64>,
+    handled: AtomicU64,
 }
 
 /// A chat whose profile picture should be checked; `changed` when WhatsApp said it is new.
@@ -298,6 +316,10 @@ enum Typed {
     Key(String),
     /// A message went out, which ends "typing" on its own.
     Sent,
+    /// A voice message is being recorded in this chat.
+    Recording(String),
+    /// The recording in this chat was sent or let go.
+    Stopped(String),
 }
 
 impl Shared {

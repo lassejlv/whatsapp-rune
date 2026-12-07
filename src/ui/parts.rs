@@ -41,6 +41,9 @@ icons! {
     IMAGE = "wa-image", r#"<rect x="3" y="4" width="18" height="16" rx="3"/><circle cx="8" cy="10" r="2"/><path d="M7 20L13.73 13.27A2 2 0 0 1 16.4 13.12L21 16.8"/>"#;
     VIDEO = "wa-video", r#"<rect x="3" y="6" width="12" height="12" rx="3"/><path d="M15 10L18.83 8.09A1.5 1.5 0 0 1 21 9.43V14.57A1.5 1.5 0 0 1 18.83 15.91L15 14"/><path d="M7 10h0"/>"#;
     MIC = "wa-mic", r#"<rect x="9" y="3" width="6" height="11" rx="3"/><path d="M9 8H15"/><path d="M5 11a7 7 0 0 0 14 0"/><path d="M12 18V21"/>"#;
+    EYE = "wa-eye", r#"<path d="M3 12c2-4.3 5.3-7 9-7s7 2.7 9 7c-2 4.3-5.3 7-9 7s-7-2.7-9-7Z"/><circle cx="12" cy="12" r="3"/>"#;
+    PALETTE = "wa-palette", r#"<path d="M12 3C17.5 3 21 6.8 21 11C21 13.8 19 15 17 15H16C14.6 15 13.7 16.2 14.6 17.4C15.2 18.8 14.8 21 12 21C7 21 3 17 3 12C3 7 7 3 12 3Z"/><path d="M8 9h0"/><path d="M12 7h0"/><path d="M16 9h0"/><path d="M8 14h0"/>"#;
+    PENCIL = "wa-pencil", r#"<path d="M4 20L5.77 14.7L15.67 4.8A2.5 2.5 0 0 1 19.2 8.33L9.3 18.23Z"/><path d="M12.84 7.63L16.37 11.16"/><path d="M5.77 14.7L9.3 18.23"/>"#;
     FILE = "wa-file", r#"<path d="M8 3H13.38A1.5 1.5 0 0 1 14.44 3.44L18.56 7.56A1.5 1.5 0 0 1 19 8.62V18A3 3 0 0 1 16 21H8A3 3 0 0 1 5 18V6A3 3 0 0 1 8 3Z"/><path d="M14 3V6a2 2 0 0 0 2 2H19"/>"#;
     ARCHIVE = "wa-archive", r#"<rect x="3" y="4" width="18" height="4" rx="1"/><path d="M5 8V18a2 2 0 0 0 2 2H17a2 2 0 0 0 2-2V8"/><path d="M10 12H14"/>"#;
     ARROW_LEFT = "wa-arrow-left", r#"<path d="M20 12H4"/><path d="M10 6L4 12L10 18"/>"#;

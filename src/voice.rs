@@ -1,7 +1,9 @@
 //! Voice messages recorded in the composer. The microphone chosen in Settings is heard until
 //! the message is sent or let go; the sound is recorded and encoded off the window's thread (see
 //! `backend::record`). This keeps what the composer draws while it records, and sends the
-//! finished note the way other files go: shown in the chat at once, uploaded behind it.
+//! finished note the way other files go: shown in the chat at once, uploaded behind it. While it
+//! records, the other side sees "recording audio", as it sees "typing", unless Settings turned
+//! that off.
 
 use std::time::Duration;
 
@@ -15,6 +17,9 @@ use crate::pictures::to_base64;
 pub const SHORTEST: f64 = 1.0;
 /// How often the composer's time and level move while recording.
 const TICK: Duration = Duration::from_millis(100);
+/// "Recording audio" is said again after this many seconds of recording, as WhatsApp does, so
+/// the other side doesn't take it back.
+pub const SAY_EVERY: f64 = 10.0;
 
 /// A voice message being recorded.
 pub struct Recording {
@@ -24,6 +29,9 @@ pub struct Recording {
     /// What the composer last drew: frames heard, and whether the microphone failed. The view
     /// is drawn again only when it changes.
     drawn: (usize, bool),
+    /// The second of the recording at which the other side was last told "recording audio";
+    /// none when it wasn't told.
+    said: Option<f64>,
 }
 
 impl Recording {
@@ -81,7 +89,8 @@ impl State {
         let Some(chat) = self.selected.clone() else {
             return;
         };
-        let recorder = if self.backend.is_none() {
+        // Tests never open the microphone, even when they read what the connection is asked.
+        let recorder = if self.backend.is_none() || cfg!(test) {
             Recorder::detached()
         } else {
             Recorder::start(self.settings.microphone.as_ref().map(|d| d.id.clone()))
@@ -91,12 +100,52 @@ impl State {
             chat,
             recorder,
             drawn: (0, false),
+            said: None,
         });
+        self.say_recording();
     }
 
     /// Lets the recording go: nothing is sent, and the microphone closes.
     pub fn cancel_recording(&mut self) {
-        self.recording = None;
+        if let Some(recording) = self.recording.take() {
+            self.stop_saying(&recording);
+        }
+    }
+
+    /// Tells the other side this records, when Settings allow it, and again every
+    /// [`SAY_EVERY`] seconds of recording. When Settings stop allowing it mid-way, it is taken
+    /// back.
+    fn say_recording(&mut self) {
+        let allowed = self.settings.typing;
+        let Some(recording) = self.recording.as_mut() else {
+            return;
+        };
+        let secs = recording.secs();
+        let due = match recording.said {
+            None => allowed,
+            Some(_) if !allowed => {
+                recording.said = None;
+                let chat = recording.chat.clone();
+                self.send(Command::Recording { chat, on: false });
+                return;
+            }
+            Some(at) => secs - at >= SAY_EVERY,
+        };
+        if due {
+            recording.said = Some(secs);
+            let chat = recording.chat.clone();
+            self.send(Command::Recording { chat, on: true });
+        }
+    }
+
+    /// The recording ended: the other side is told, if it was told it began.
+    fn stop_saying(&self, recording: &Recording) {
+        if recording.said.is_some() {
+            self.send(Command::Recording {
+                chat: recording.chat.clone(),
+                on: false,
+            });
+        }
     }
 
     /// Ends the recording and sends it as a voice message, answering the reply in progress. It
@@ -106,6 +155,7 @@ impl State {
         let Some(recording) = self.recording.take() else {
             return;
         };
+        self.stop_saying(&recording);
         if recording.secs() < SHORTEST {
             return;
         }
@@ -180,6 +230,7 @@ impl State {
 
     /// Keeps the composer's time and level moving while recording. True when they changed.
     pub fn tick_recording(&mut self, tx: &mut rune::Tx) -> bool {
+        self.say_recording();
         let Some(recording) = self.recording.as_mut() else {
             return false;
         };
@@ -399,5 +450,110 @@ mod tests {
                 .to_string()
                 .contains("No microphone was found")
         );
+    }
+
+    /// What the connection was told about "recording audio", in order: the chat, and whether
+    /// this records there.
+    fn said(sent: &mut tokio::sync::mpsc::UnboundedReceiver<Command>) -> Vec<(String, bool)> {
+        let mut out = Vec::new();
+        while let Ok(command) = sent.try_recv() {
+            if let Command::Recording { chat, on } = command {
+                out.push((chat, on));
+            }
+        }
+        out
+    }
+
+    fn told(on: bool) -> Vec<(String, bool)> {
+        vec![(ASTRID.to_owned(), on)]
+    }
+
+    #[test]
+    fn the_other_side_hears_recording_audio_again_every_ten_seconds_until_it_is_sent() {
+        let mut state = open();
+        let (backend, mut sent) = crate::backend::Backend::capture();
+        state.backend = Some(backend);
+        let mut rt = runtime(state);
+        tap(&mut rt, "record");
+        assert_eq!(said(&mut sent), told(true), "said as it starts");
+        hear(&rt.state, 6.0);
+        settle(&mut rt);
+        assert!(said(&mut sent).is_empty(), "not again yet");
+        hear(&rt.state, 5.0);
+        settle(&mut rt);
+        assert_eq!(said(&mut sent), told(true), "said again after ten seconds");
+        hear(&rt.state, 9.0);
+        settle(&mut rt);
+        assert!(said(&mut sent).is_empty());
+        hear(&rt.state, 1.5);
+        settle(&mut rt);
+        assert_eq!(said(&mut sent), told(true));
+        tap(&mut rt, "record-send");
+        assert_eq!(said(&mut sent), told(false), "taken back once sent");
+        let last = rt.state.chats[ASTRID].last().unwrap().clone();
+        assert_eq!(last.kind, Kind::Voice);
+        if let Some(path) = last.media.as_ref().and_then(|m| rt.state.file_of(m)) {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    #[test]
+    fn letting_a_recording_go_takes_recording_audio_back() {
+        let mut state = open();
+        let (backend, mut sent) = crate::backend::Backend::capture();
+        state.backend = Some(backend);
+        state.start_recording();
+        state.cancel_recording();
+        assert_eq!(said(&mut sent), [told(true), told(false)].concat());
+        // Leaving the chat lets it go, and takes it back too.
+        state.start_recording();
+        state.select(crate::sample::GROUP);
+        assert_eq!(said(&mut sent), [told(true), told(false)].concat());
+        // A tap too short to send still takes it back.
+        state.select(ASTRID);
+        state.start_recording();
+        hear(&state, 0.4);
+        state.send_recording();
+        assert_eq!(said(&mut sent), [told(true), told(false)].concat());
+    }
+
+    #[test]
+    fn with_typing_off_in_settings_nothing_is_said() {
+        let mut state = open();
+        let (backend, mut sent) = crate::backend::Backend::capture();
+        state.backend = Some(backend);
+        state.settings.typing = false;
+        state.start_recording();
+        hear(&state, 12.0);
+        state.say_recording();
+        state.cancel_recording();
+        assert!(said(&mut sent).is_empty());
+        // Turned off while recording: it is taken back then, and not said again.
+        state.settings.typing = true;
+        state.start_recording();
+        state.settings.typing = false;
+        hear(&state, 12.0);
+        state.say_recording();
+        state.cancel_recording();
+        assert_eq!(said(&mut sent), [told(true), told(false)].concat());
+    }
+
+    #[test]
+    fn someone_recording_audio_shows_where_typing_does() {
+        let mut state = open();
+        state.set_activity(ASTRID, Some(ASTRID.into()), true, 1);
+        let rt = runtime(state);
+        assert!(rt.find("typing").is_some(), "the bubble");
+        assert!(rt.find("typing-mic").is_some());
+        let said = rt.accessibility_json().to_string();
+        assert!(said.contains("Recording audio…"), "the header line");
+        assert!(said.contains("Astrid Holm is recording audio"));
+        // Typing again, the microphone goes.
+        let mut state = open();
+        state.set_activity(ASTRID, Some(ASTRID.into()), true, 1);
+        state.set_typing(ASTRID, Some(ASTRID.into()), 2);
+        assert!(!state.chats[ASTRID].voice);
+        state.set_activity(ASTRID, None, true, 3);
+        assert!(!state.chats[ASTRID].voice, "stopped is neither");
     }
 }
