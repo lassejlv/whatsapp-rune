@@ -2,7 +2,7 @@
 
 use rune::{El, Icon, SurfaceFit, icon, row, text};
 
-use super::theme::{Theme, identity, identity_ink};
+use super::theme::{self, Theme, identity, identity_ink};
 use crate::model::{Kind, State, Status};
 
 /// One icon set (Lunicons, added via `lunicons` CLI into `assets/icons`), drawn on a 24 point
@@ -56,6 +56,7 @@ icons! {
     PLUS = "wa-plus", r#"<path d="M12 5V19"/><path d="M5 12H19"/>"#;
     X = "wa-x", r#"<path d="M6 6L18 18"/><path d="M18 6L6 18"/>"#;
     DOWNLOAD = "wa-download", r#"<path d="M4 14v3a3 3 0 0 0 3 3h10a3 3 0 0 0 3-3v-3"/><path d="M12 3V15"/><path d="M7 10L12 15L17 10"/>"#;
+    SETTINGS = "wa-settings", r#"<path d="M10.39 4.84L10.44 3.85A.9.9 0 0 1 11.34 3H12.66A.9.9 0 0 1 13.56 3.85L13.61 4.84A.9.9 0 0 0 14.17 5.62L14.98 5.96A.9.9 0 0 0 15.92 5.8L16.66 5.14A.9.9 0 0 1 17.9 5.17L18.83 6.1A.9.9 0 0 1 18.86 7.34L18.2 8.08A.9.9 0 0 0 18.04 9.02L18.38 9.83A.9.9 0 0 0 19.16 10.39L20.15 10.44A.9.9 0 0 1 21 11.34V12.66A.9.9 0 0 1 20.15 13.56L19.16 13.61A.9.9 0 0 0 18.38 14.17L18.04 14.98A.9.9 0 0 0 18.2 15.92L18.86 16.66A.9.9 0 0 1 18.83 17.9L17.9 18.83A.9.9 0 0 1 16.66 18.86L15.92 18.2A.9.9 0 0 0 14.98 18.04L14.17 18.38A.9.9 0 0 0 13.61 19.16L13.56 20.15A.9.9 0 0 1 12.66 21H11.34A.9.9 0 0 1 10.44 20.15L10.39 19.16A.9.9 0 0 0 9.83 18.38L9.02 18.04A.9.9 0 0 0 8.08 18.2L7.34 18.86A.9.9 0 0 1 6.1 18.83L5.17 17.9A.9.9 0 0 1 5.14 16.66L5.8 15.92A.9.9 0 0 0 5.96 14.98L5.62 14.17A.9.9 0 0 0 4.84 13.61L3.85 13.56A.9.9 0 0 1 3 12.66V11.34A.9.9 0 0 1 3.85 10.44L4.84 10.39A.9.9 0 0 0 5.62 9.83L5.96 9.02A.9.9 0 0 0 5.8 8.08L5.14 7.34A.9.9 0 0 1 5.17 6.1L6.1 5.17A.9.9 0 0 1 7.34 5.14L8.08 5.8A.9.9 0 0 0 9.02 5.96L9.83 5.62A.9.9 0 0 0 10.39 4.84Z"/><circle cx="12" cy="12" r="3"/>"#;
     LOG_OUT = "wa-log-out", r#"<path d="M10 4H7a3 3 0 0 0-3 3v10a3 3 0 0 0 3 3h3"/><path d="M10 12H20"/><path d="M16 8L20 12L16 16"/>"#;
 }
 
@@ -92,7 +93,7 @@ pub fn initials(name: &str) -> String {
 /// A chat's round mark: its profile picture when it has one, drawn over the identity mark
 /// that shows until the picture is decoded and whenever there is none.
 pub fn avatar(s: &State, t: &Theme, seed: &str, name: &str, group: bool, size: f32) -> El {
-    let mark = identity_mark(t, seed, name, group, size);
+    let mark = identity_mark(s, t, seed, name, group, size);
     match s.pictures.avatar_of(seed) {
         Some(picture) => mark.child(
             row()
@@ -104,10 +105,17 @@ pub fn avatar(s: &State, t: &Theme, seed: &str, name: &str, group: bool, size: f
     }
 }
 
+/// The identity hue of a chat or person: the colour chosen in their profile, else their own.
+pub fn hue_of(s: &State, seed: &str) -> f32 {
+    theme::hue(seed, s.custom.get(seed).and_then(|c| c.hue))
+}
+
 /// A round identity mark: initials on the chat's own muted hue, or a person or group glyph when
-/// the name has no letters. `seed` is the chat's address, so the colour never changes.
-fn identity_mark(t: &Theme, seed: &str, name: &str, group: bool, size: f32) -> El {
-    let (fill, ink) = (identity(seed, t.dark), identity_ink(seed, t.dark));
+/// the name has no letters. `seed` is the chat's address, so the colour never changes unless
+/// one is chosen in the profile.
+fn identity_mark(s: &State, t: &Theme, seed: &str, name: &str, group: bool, size: f32) -> El {
+    let hue = hue_of(s, seed);
+    let (fill, ink) = (identity(hue, t.dark), identity_ink(hue, t.dark));
     let letters = initials(name);
     let mark = if letters.is_empty() {
         icon(if group { &USERS } else { &USER }, (size * 0.45).round()).color(ink)

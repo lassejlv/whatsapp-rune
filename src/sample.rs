@@ -144,6 +144,58 @@ pub const SCENES: &[Scene] = &[
         s.select(ASTRID);
         ready(s);
     }),
+    ("settings", |s| {
+        open(s, ASTRID);
+        s.settings_open = true;
+    }),
+    ("settings-off", |s| {
+        open(s, ASTRID);
+        s.settings_open = true;
+        s.settings.notifications = false;
+        s.settings.online = false;
+        s.settings.appearance = crate::settings::Appearance::Dark;
+        s.settings.density = crate::settings::Density::Compact;
+    }),
+    ("profile", |s| {
+        open(s, ASTRID);
+        s.toggle_profile();
+    }),
+    ("profile-custom", |s| {
+        open(s, ASTRID);
+        s.toggle_profile();
+        s.set_hue(ASTRID, Some(7));
+        s.nickname = rune::TextEdit::new("Søs");
+        s.nickname_typed();
+    }),
+    ("group-profile", |s| {
+        open(s, GROUP);
+        s.toggle_profile();
+    }),
+    ("member-profile", |s| {
+        open(s, GROUP);
+        s.open_profile(MADS);
+        s.set_hue(MADS, Some(2));
+        s.nickname = rune::TextEdit::new("Løbe-Mads");
+        s.nickname_typed();
+    }),
+    ("typing", |s| {
+        open(s, ASTRID);
+        s.set_typing(ASTRID, Some(ASTRID.into()), 1);
+    }),
+    ("group-typing", |s| {
+        open(s, GROUP);
+        s.set_typing(GROUP, Some(MADS.into()), 1);
+    }),
+    ("roomy", |s| {
+        open(s, GROUP);
+        s.settings.text_size = crate::settings::TextSize::Large;
+        s.settings.clock_24h = false;
+    }),
+    ("compact", |s| {
+        open(s, GROUP);
+        s.settings.text_size = crate::settings::TextSize::Small;
+        s.settings.density = crate::settings::Density::Compact;
+    }),
 ];
 
 /// A linked account with `chat` open and its pictures decoded.

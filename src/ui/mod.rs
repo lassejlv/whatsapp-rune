@@ -3,6 +3,8 @@
 mod chat;
 mod link;
 mod parts;
+mod profile;
+mod settings;
 mod sidebar;
 pub mod theme;
 
@@ -16,9 +18,12 @@ use crate::model::{Link, State};
 use theme::Theme;
 
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
-    let t = Rc::new(Theme::new(cx.system_dark()));
+    let t = Rc::new(Theme::new(s.settings.appearance.dark(cx.system_dark())));
+    // Window buttons the app's title bar carries (Windows, GNOME) take the theme's ink.
+    cx.caption_color(t.text);
     let mut layer = Vec::new();
     let body = match s.link {
+        Link::Linked if s.settings_open => settings::page(s, &t, cx),
         Link::Linked => shell(s, cx, &t, &mut layer),
         _ => link::screen(s, cx, &t),
     };
@@ -37,7 +42,12 @@ fn shell(s: &State, cx: &mut Cx<State>, t: &Rc<Theme>, layer: &mut Vec<El>) -> E
             |s: &mut State| &mut s.sidebar,
             sidebar::sidebar(s, t, layer),
         )
-        .toolbar(chat::header(s, t))
+        .inspector(
+            &s.profile,
+            |s: &mut State| &mut s.profile,
+            profile::panel(s, t, cx.chrome_insets().trailing > 0.0),
+        )
+        .toolbar(chat::header(s, t, cx.chrome_insets().trailing))
         .titlebar_inset(cx.titlebar_inset())
         .frame_inset(8.0)
         .toolbar_in_panel()

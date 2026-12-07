@@ -83,15 +83,29 @@ impl Clock {
 
     /// "14:05".
     pub fn time(&self, ts: i64) -> String {
+        self.time_in(ts, true)
+    }
+
+    /// "14:05", or "2:05 PM" when not `h24`.
+    pub fn time_in(&self, ts: i64, h24: bool) -> String {
         let t = self.local(ts);
-        format!("{:02}:{:02}", t.hour(), t.minute())
+        if h24 {
+            return format!("{:02}:{:02}", t.hour(), t.minute());
+        }
+        let (pm, hour) = t.hour12();
+        format!("{hour}:{:02} {}", t.minute(), if pm { "PM" } else { "AM" })
     }
 
     /// A chat row's time: the time today, then "Yesterday", a weekday, a date.
     pub fn brief(&self, ts: i64) -> String {
+        self.brief_in(ts, true)
+    }
+
+    /// [`Clock::brief`], with today's time as [`Clock::time_in`] gives it.
+    pub fn brief_in(&self, ts: i64, h24: bool) -> String {
         let t = self.local(ts);
         match self.days_ago(ts) {
-            i64::MIN..=0 => self.time(ts),
+            i64::MIN..=0 => self.time_in(ts, h24),
             1 => "Yesterday".to_owned(),
             2..=6 => DAYS[t.weekday().num_days_from_monday() as usize][..3].to_owned(),
             _ if t.year() == self.local(self.now).year() => {
@@ -127,7 +141,11 @@ mod tests {
 
     #[test]
     fn times_at_the_edges_of_the_range_do_not_panic() {
-        for clock in [Clock::system(), Clock::fixed(0, 14 * 3600), Clock::fixed(0, -12 * 3600)] {
+        for clock in [
+            Clock::system(),
+            Clock::fixed(0, 14 * 3600),
+            Clock::fixed(0, -12 * 3600),
+        ] {
             for ts in [i64::MIN, i64::MIN + 1, -1, 0, i64::MAX - 1, i64::MAX] {
                 let _ = (clock.time(ts), clock.brief(ts), clock.day(ts));
                 let _ = clock.same_day(ts, clock.now);
@@ -144,6 +162,17 @@ mod tests {
         assert_eq!(clock.day(now), "Today");
         assert_eq!(clock.day(now - 3600), "Yesterday");
         assert!(!clock.same_day(now, now - 3600));
+    }
+
+    #[test]
+    fn a_twelve_hour_clock_says_am_and_pm() {
+        // 2026-12-06 13:05 and 00:30 UTC.
+        let (afternoon, night) = (1_796_562_300, 1_796_517_000);
+        let clock = Clock::fixed(afternoon, 0);
+        assert_eq!(clock.time_in(afternoon, false), "1:05 PM");
+        assert_eq!(clock.time_in(night, false), "12:30 AM");
+        assert_eq!(clock.brief_in(afternoon, false), "1:05 PM");
+        assert_eq!(clock.time_in(afternoon, true), "13:05");
     }
 
     #[test]

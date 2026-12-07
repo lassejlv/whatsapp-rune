@@ -38,6 +38,8 @@ pub fn load(dir: &Path) -> Vec<Update> {
 
 enum Op {
     Append(Vec<Update>),
+    /// Replace the settings file with these bytes.
+    Settings(Vec<u8>),
     /// Replace the log with these updates: a compacted snapshot, or nothing after a logout.
     Rewrite(Vec<Update>),
     /// Answers once everything sent before it is written.
@@ -73,19 +75,12 @@ impl Store {
                         Op::Flush(done) => {
                             let _ = done.send(());
                         }
+                        Op::Settings(bytes) => {
+                            let _ =
+                                replace(&dir, crate::settings::FILE, |out| out.write_all(&bytes));
+                        }
                         Op::Rewrite(updates) => {
-                            // Written beside the log and renamed over it, so a crash leaves one whole file.
-                            // It reaches the disk before the rename, or a crash could leave
-                            // an empty log under the old name.
-                            let tmp = dir.join(format!("{LOG}.tmp"));
-                            let written = File::create(&tmp).and_then(|file| {
-                                let mut out = BufWriter::new(file);
-                                write_all(&mut out, &updates)?;
-                                out.into_inner().map_err(|e| e.into_error())?.sync_all()
-                            });
-                            if written.is_ok() && fs::rename(&tmp, &path).is_ok() {
-                                // And so does the rename itself.
-                                let _ = File::open(&dir).and_then(|d| d.sync_all());
+                            if replace(&dir, LOG, |out| write_all(out, &updates)).is_ok() {
                                 log = append_to(&path);
                             }
                         }
@@ -99,8 +94,8 @@ impl Store {
         // The app quits by ending the process, which doesn't wait for the writer thread.
         static AT_EXIT: Once = Once::new();
         AT_EXIT.call_once(|| {
-            // SAFETY: `flush_all` is a plain function that lives as long as the process.
-            unsafe { atexit(flush_all) };
+            // SAFETY: `flush_at_exit` is a plain function that lives as long as the process.
+            unsafe { atexit(flush_at_exit) };
         });
         Store { tx }
     }
@@ -114,6 +109,30 @@ impl Store {
     pub fn rewrite(&self, updates: Vec<Update>) {
         let _ = self.tx.send(Op::Rewrite(updates));
     }
+
+    /// Writes the settings, after anything queued before them.
+    pub fn save_settings(&self, settings: &crate::settings::Settings) {
+        let _ = self.tx.send(Op::Settings(settings.to_json()));
+    }
+}
+
+/// Replaces `dir/name` with what `fill` writes. It is written beside the file and renamed over
+/// it, so a crash leaves one whole file. It reaches the disk before the rename, or a crash could
+/// leave an empty file under the old name, and so does the rename itself.
+fn replace(
+    dir: &Path,
+    name: &str,
+    fill: impl FnOnce(&mut BufWriter<File>) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    let tmp = dir.join(format!("{name}.tmp"));
+    let file = File::create(&tmp)?;
+    let mut out = BufWriter::new(file);
+    fill(&mut out)?;
+    out.flush()?;
+    out.into_inner().map_err(|e| e.into_error())?.sync_all()?;
+    fs::rename(&tmp, dir.join(name))?;
+    let _ = File::open(dir).and_then(|d| d.sync_all());
+    Ok(())
 }
 
 /// Waits until everything sent so far is written, or the wait runs out.
@@ -128,12 +147,19 @@ unsafe extern "C" {
     fn atexit(callback: extern "C" fn()) -> std::ffi::c_int;
 }
 
-/// Runs as the process ends: what the writers still have queued is written first.
-extern "C" fn flush_all() {
+/// Waits until what every store still has queued is written. Rune ends a quitting app at once
+/// (`_exit`, or `TerminateProcess` on Windows), which runs no `atexit` handler, so the app hands
+/// this to `rune::fast_exit` as its last step.
+pub fn flush_all() {
     let open = OPEN.lock().map(|o| o.clone()).unwrap_or_default();
     for tx in &open {
         flush(tx);
     }
+}
+
+/// Runs as the process ends by returning from `main` or calling `exit`.
+extern "C" fn flush_at_exit() {
+    flush_all();
 }
 
 fn append_to(path: &Path) -> Option<BufWriter<File>> {
@@ -188,6 +214,24 @@ mod tests {
         log.extend(b"\n");
         fs::write(dir.join(LOG), log).unwrap();
         assert_eq!(chats(&load(&dir)), ["a", "b"]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn settings_are_written_whole_and_read_back() {
+        use crate::settings::{Appearance, Settings};
+        let dir = scratch("settings");
+        let store = Store::open(dir.clone());
+        let settings = Settings {
+            sound: false,
+            appearance: Appearance::Light,
+            ..Settings::default()
+        };
+        store.save_settings(&Settings::default());
+        store.save_settings(&settings);
+        flush(&store.tx);
+        assert_eq!(Settings::load(&dir), settings, "the last one wins");
+        assert!(!dir.join(format!("{}.tmp", crate::settings::FILE)).exists());
         let _ = fs::remove_dir_all(&dir);
     }
 

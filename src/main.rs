@@ -7,39 +7,60 @@
 //! cargo test
 //! ```
 
+// A release build on Windows opens no console window beside the app.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 mod backend;
 mod files;
 mod model;
 mod pictures;
+mod profile;
 mod qr;
 mod sample;
+mod settings;
 mod store;
 mod time;
 mod ui;
 
 use std::sync::LazyLock;
 
-use rune::{AppSpec, Chord, Chrome, Key, KeyEvent, Tx};
+use rune::{AppSpec, Chord, Chrome, Key, KeyEvent, MenuItem, Tx};
 use rune_kit::shell;
 
 use model::State;
 
 pub const SIZE: (f32, f32) = (1040.0, 700.0);
 
-static SEARCH: LazyLock<Chord> = LazyLock::new(|| Chord::parse("mod+k").expect("a valid chord"));
+pub static SEARCH: LazyLock<Chord> =
+    LazyLock::new(|| Chord::parse("mod+k").expect("a valid chord"));
 static NEW_CHAT: LazyLock<Chord> = LazyLock::new(|| Chord::parse("mod+n").expect("a valid chord"));
+/// ⌘, on a Mac and Ctrl+, elsewhere: Settings, opened or closed.
+pub static SETTINGS: LazyLock<Chord> =
+    LazyLock::new(|| Chord::parse("mod+comma").expect("a valid chord"));
+/// The open chat's profile at the side.
+static PROFILE: LazyLock<Chord> = LazyLock::new(|| Chord::parse("mod+i").expect("a valid chord"));
+/// What sends a message when Return starts a new line (see Settings).
+pub static SEND_KEYS: LazyLock<Chord> =
+    LazyLock::new(|| Chord::parse("mod+enter").expect("a valid chord"));
 
-/// The chats as the last run left them. A scripted or rendered run starts empty.
+/// The chats and settings as the last run left them. A scripted or rendered run starts empty.
 fn init() -> State {
     let mut state = State::new();
     if !rune::is_headless()
         && let Some(dir) = store::data_dir()
     {
+        state.settings = settings::Settings::load(&dir);
         state.media_dir = dir.join(store::MEDIA);
         state.avatar_dir = dir.join(store::AVATARS);
         state.restore(store::load(&dir));
     }
     state
+}
+
+/// Settings opens over the chats, or closes back to them.
+fn toggle_settings(s: &mut State, _: &mut Tx) {
+    s.settings_open = !s.settings_open;
+    s.menu = None;
 }
 
 /// Pictures decode on Rune's worker and wake the window when they are ready.
@@ -52,6 +73,23 @@ fn poll(s: &mut State, _now: f64, tx: &mut Tx) -> bool {
 }
 
 fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if SETTINGS.matches_tx(ev, tx) {
+        if matches!(s.link, model::Link::Linked) {
+            toggle_settings(s, tx);
+        }
+        return true;
+    }
+    if s.settings_open {
+        if ev.key == Key::Escape {
+            s.settings_open = false;
+            return true;
+        }
+        return false;
+    }
+    if PROFILE.matches_tx(ev, tx) {
+        s.toggle_profile();
+        return true;
+    }
     if shell::is_sidebar_toggle(ev) {
         s.sidebar.toggle();
         return true;
@@ -73,6 +111,10 @@ fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         s.replying = None;
         return true;
     }
+    if ev.key == Key::Escape && s.profile.is_open() {
+        s.close_profile();
+        return true;
+    }
     false
 }
 
@@ -88,21 +130,48 @@ pub fn spec() -> AppSpec<State> {
 }
 
 fn main() {
+    if !rune::is_headless() {
+        windows_identity();
+    }
     // Starts the GPU device while the platform starts; the first window takes it.
     rune::prewarm_gpu();
+    // A quitting app ends at once, without `atexit`: what the log still has queued is written
+    // first.
+    rune::fast_exit(store::flush_all);
     // The traffic lights sit centred on the toolbar band of the framed panel.
     let chrome = Chrome {
         full_size_content: true,
         traffic_lights: Some((16.0, 25.0)),
         drag_regions: true,
     };
+    // The window takes the appearance Settings chose before it first draws.
+    let appearance = store::data_dir()
+        .filter(|_| !rune::is_headless())
+        .map(|dir| settings::Settings::load(&dir).appearance)
+        .unwrap_or_default();
     let mut app = rune::App::new(spec())
         .window_options(rune::WindowOptions {
-            transparent: true,
+            // Only the Mac's sidebar material shows through the window.
+            transparent: cfg!(target_os = "macos"),
             ..Default::default()
         })
         .chrome(chrome)
-        .standard_menus();
+        .color_scheme(appearance.scheme())
+        .standard_menus()
+        // The app menu's Settings item, where a Mac app keeps it. Other platforms take the
+        // same keys in `on_key`.
+        .menu_item(
+            MenuItem::new("Settings…", toggle_settings)
+                .id("settings")
+                .key_equivalent("cmd+comma".parse().expect("a valid shortcut")),
+        );
+    // Elsewhere the app draws the title bar too: the toolbar band and the frame above the panel,
+    // with the platform's own window buttons over its trailing end (Windows' minimize, maximize
+    // and close; on GNOME, the round buttons its layout names). The views keep clear of them.
+    #[cfg(not(target_os = "macos"))]
+    {
+        app = app.titlebar(rune::Titlebar::new(8.0 + shell::TOOLBAR_HEIGHT));
+    }
     if !rune::is_headless() {
         // Once the window is up: its icon carries the unread count, and the person is asked
         // whether messages may be announced.
@@ -130,16 +199,46 @@ fn main() {
         app.handle().update(move |s: &mut State, _| {
             let log = store::Store::open(dir.clone());
             log.rewrite(s.snapshot());
+            s.store = Some(log.clone());
             let seed = backend::Seed {
                 account: s.me.as_ref().map(|(id, _)| id.clone()),
                 aliases: s.aliases.clone(),
                 hidden: s.hidden_ids(),
                 avatars: s.avatars.clone(),
+                available: s.focused && s.settings.online,
             };
             s.backend = Some(backend::start(handle, dir, log, seed));
         });
     }
     app.run();
+}
+
+/// On Windows: one copy of the app runs at a time (two would share one WhatsApp session), its
+/// windows carry its icon, and its notifications its name and icon. Nothing elsewhere.
+fn windows_identity() {
+    #[cfg(windows)]
+    {
+        /// Who the app is to Windows: its notifications, its taskbar group, its one copy. The
+        /// same as the Mac bundle's identifier.
+        const APP_USER_MODEL_ID: &str = "local.whatsapp-rune";
+        if !rune::single_instance(APP_USER_MODEL_ID) {
+            std::process::exit(0);
+        }
+        const ICON: &[u8] = include_bytes!("../assets/icon.png");
+        let _ = rune::set_app_icon(ICON);
+        let mut identity = rune_notify::Identity::new(APP_USER_MODEL_ID, "WhatsApp");
+        // A toast takes its icon from a file, so the app writes one beside its data.
+        if let Some(dir) = store::data_dir()
+            && std::fs::create_dir_all(&dir).is_ok()
+        {
+            let icon = dir.join("icon.png");
+            if std::fs::read(&icon).ok().as_deref() != Some(ICON) {
+                let _ = std::fs::write(&icon, ICON);
+            }
+            identity = identity.icon(icon);
+        }
+        let _ = rune_notify::register(&identity);
+    }
 }
 
 #[cfg(test)]
@@ -306,7 +405,10 @@ mod tests {
             ts: sent_at + 5,
         });
         let chat = &state.chats[ASTRID];
-        assert!(chat.messages.windows(2).all(|p| p[0].ts <= p[1].ts), "still in order");
+        assert!(
+            chat.messages.windows(2).all(|p| p[0].ts <= p[1].ts),
+            "still in order"
+        );
         let sent = chat.message("3EB0SORT").expect("the sent message");
         assert_eq!(sent.ts, sent_at);
         assert_eq!(chat.last().map(|m| m.id.as_str()), Some("reply-1"));
@@ -581,7 +683,10 @@ mod tests {
             from_me: Some(false),
             sender: Some(stranger.into()),
         });
-        assert_ne!(state.chats[GROUP].message("g1").unwrap().kind, Kind::Deleted);
+        assert_ne!(
+            state.chats[GROUP].message("g1").unwrap().kind,
+            Kind::Deleted
+        );
 
         state.apply(edit(Some(false), Some(MADS)));
         assert_eq!(text(&state), "Forfalsket");
@@ -593,7 +698,11 @@ mod tests {
         });
         state.apply(edit(Some(false), Some(MADS)));
         let m = state.chats[GROUP].message("g1").unwrap();
-        assert_eq!((m.kind, m.text.as_str()), (Kind::Deleted, ""), "stays deleted");
+        assert_eq!(
+            (m.kind, m.text.as_str()),
+            (Kind::Deleted, ""),
+            "stays deleted"
+        );
 
         // A log line from before authors were carried still applies.
         let old: Update = serde_json::from_str(
@@ -1728,6 +1837,228 @@ mod tests {
         assert_eq!((media.w, media.h), (800, 600));
 
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The platform's shortcut modifier with a character: ⌘ on a Mac, Ctrl elsewhere.
+    fn command(c: char) -> KeyEvent {
+        KeyEvent {
+            key: Key::Command(c),
+            mods: rune::Mods {
+                cmd: true,
+                ctrl: !cfg!(target_os = "macos"),
+                logo: cfg!(target_os = "macos"),
+                ..Default::default()
+            },
+        }
+    }
+
+    fn escape() -> KeyEvent {
+        KeyEvent {
+            key: Key::Escape,
+            mods: Default::default(),
+        }
+    }
+
+    /// A runtime that routes unhandled keys to the app's shortcuts, as the window does.
+    fn keyed(state: State) -> Runtime<State> {
+        let mut rt = runtime(state);
+        rt.on_key = Some(on_key);
+        rt
+    }
+
+    #[test]
+    fn the_shortcuts_parse_and_read_per_platform() {
+        use rune::KeyPlatform::{Linux, Mac, Windows};
+        assert_eq!(SETTINGS.label_on(Mac), "⌘,");
+        assert_eq!(SEARCH.label_on(Mac), "⌘K");
+        for platform in [Windows, Linux] {
+            assert_eq!(SETTINGS.label_on(platform), "Ctrl+,");
+            assert_eq!(SEARCH.label_on(platform), "Ctrl+K");
+            assert_eq!(PROFILE.label_on(platform), "Ctrl+I");
+            assert!(SEND_KEYS.label_on(platform).starts_with("Ctrl+"));
+        }
+    }
+
+    #[test]
+    fn the_settings_shortcut_opens_settings_and_escape_closes_them() {
+        let mut rt = keyed(linked());
+        rt.key(command(','));
+        settle(&mut rt);
+        assert!(rt.state.settings_open);
+        assert!(rt.find("settings").is_some(), "the page is drawn");
+        assert!(rt.find("sidebar").is_none(), "over the chats");
+        rt.key(escape());
+        settle(&mut rt);
+        assert!(!rt.state.settings_open);
+        rt.key(command(','));
+        settle(&mut rt);
+        rt.key(command(','));
+        settle(&mut rt);
+        assert!(!rt.state.settings_open, "the shortcut closes them too");
+        tap(&mut rt, "account");
+        tap(&mut rt, "settings");
+        assert!(rt.state.settings_open, "and the account menu opens them");
+        tap(&mut rt, "settings-back");
+        assert!(!rt.state.settings_open);
+    }
+
+    #[test]
+    fn settings_need_a_linked_account() {
+        let mut state = State::new();
+        state.link = crate::qr::qr("2@code,key,key,key").map_or(Link::Starting, Link::Code);
+        let mut rt = keyed(state);
+        rt.key(command(','));
+        settle(&mut rt);
+        assert!(!rt.state.settings_open);
+    }
+
+    #[test]
+    fn a_switch_flips_its_setting_and_a_dimmed_one_does_nothing() {
+        let mut state = linked();
+        state.settings_open = true;
+        let mut rt = runtime(state);
+        tap(&mut rt, "section-notifications/rows/notify/switch");
+        assert!(!rt.state.settings.notifications);
+        tap(&mut rt, "section-notifications/rows/sound/switch");
+        assert!(rt.state.settings.sound, "sound waits for notifications");
+        tap(&mut rt, "section-notifications/rows/notify/switch");
+        tap(&mut rt, "section-notifications/rows/sound/switch");
+        assert!(!rt.state.settings.sound);
+        let tree = rt.accessibility_json().to_string();
+        for words in [
+            "Show notifications",
+            "Show when I'm online",
+            "Theme",
+            "24-hour time",
+        ] {
+            assert!(tree.contains(words), "the tree names {words:?}");
+        }
+    }
+
+    #[test]
+    fn notifications_follow_their_settings() {
+        let mut state = linked();
+        state.select(ASTRID);
+        state.set_focused(false);
+        let now = state.clock.now;
+        state.settings.previews = false;
+        state.apply(Update::Message {
+            chat: ASTRID.into(),
+            message: incoming("p1", "Hemmeligt", now),
+        });
+        assert_eq!(
+            state.announced.last().map(|n| n.body.as_str()),
+            Some("New message")
+        );
+        state.settings.notifications = false;
+        state.apply(Update::Message {
+            chat: GROUP.into(),
+            message: incoming("p2", "Hej", now),
+        });
+        assert_eq!(state.announced.len(), 1, "no notification at all");
+        assert_eq!(state.chats[GROUP].unread, 3, "still unread");
+    }
+
+    #[test]
+    fn photos_wait_to_be_opened_when_downloads_are_off() {
+        let mut state = linked();
+        state.online = true;
+        state.settings.auto_download = false;
+        state.select(ASTRID);
+        state.shown(ASTRID, "a5");
+        assert!(state.fetching.is_empty());
+        state.settings.auto_download = true;
+        state.shown(ASTRID, "a5");
+        assert!(state.fetching.contains("a5"));
+    }
+
+    #[test]
+    fn return_starts_a_line_when_settings_say_so() {
+        let mut state = linked();
+        state.select(ASTRID);
+        state.settings.enter_sends = false;
+        state.draft = rune::TextEdit::new("Første linje");
+        state.draft.focused = true;
+        let mut rt = runtime(state);
+        let before = rt.state.chats[ASTRID].messages.len();
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Default::default(),
+        });
+        settle(&mut rt);
+        assert_eq!(
+            rt.state.chats[ASTRID].messages.len(),
+            before,
+            "nothing sent"
+        );
+        assert!(rt.state.draft.text.contains('\n'));
+    }
+
+    #[test]
+    fn appearance_settings_change_the_conversation() {
+        use crate::settings::{Appearance, TextSize};
+        let mut state = linked();
+        state.select(ASTRID);
+        state.settings.clock_24h = false;
+        state.settings.appearance = Appearance::Dark;
+        state.settings.text_size = TextSize::Large;
+        let rt = runtime(state);
+        let tree = rt.accessibility_json().to_string();
+        assert!(
+            tree.contains(" PM") || tree.contains(" AM"),
+            "times on a 12-hour clock"
+        );
+        assert!(rt.find("msg-a9").is_some());
+    }
+
+    #[test]
+    fn the_chat_identity_opens_its_profile_and_a_sender_opens_theirs() {
+        use crate::sample::MADS;
+        let mut state = linked();
+        state.select(ASTRID);
+        let mut rt = keyed(state);
+        tap(&mut rt, "chat-identity");
+        assert!(rt.state.profile.is_open());
+        assert_eq!(rt.state.profile_id(), Some(ASTRID));
+        assert!(rt.find("profile").is_some());
+        rt.key(escape());
+        settle(&mut rt);
+        assert!(!rt.state.profile.is_open());
+        rt.key(command('i'));
+        settle(&mut rt);
+        assert!(rt.state.profile.is_open(), "the shortcut opens it");
+
+        tap(&mut rt, &format!("chat-{GROUP}"));
+        tap(&mut rt, "msg-g1/line/stack/bubble/sender");
+        assert_eq!(rt.state.profile_id(), Some(MADS));
+        tap(&mut rt, "hue-3");
+        assert_eq!(rt.state.custom[MADS].hue, Some(3));
+        tap(&mut rt, "profile-back");
+        assert_eq!(rt.state.profile_id(), Some(GROUP));
+        tap(&mut rt, &format!("person-{MADS}"));
+        tap(&mut rt, "profile-message");
+        assert_eq!(rt.state.selected.as_deref(), Some(MADS));
+    }
+
+    #[test]
+    fn someone_typing_shows_as_a_bubble_until_their_message_lands() {
+        let mut state = linked();
+        state.select(ASTRID);
+        state.set_typing(ASTRID, Some(ASTRID.into()), 1);
+        let mut rt = runtime(state);
+        assert!(rt.find("typing").is_some());
+        let tree = rt.accessibility_json().to_string();
+        assert!(tree.contains("Astrid Holm is typing"));
+        let now = rt.state.clock.now;
+        rt.update(|s, _| {
+            s.apply(Update::Message {
+                chat: ASTRID.into(),
+                message: incoming("t1", "Her er jeg", now),
+            })
+        });
+        settle(&mut rt);
+        assert!(rt.find("typing").is_none());
+        assert!(rt.find("msg-t1").is_some());
     }
 
     #[test]

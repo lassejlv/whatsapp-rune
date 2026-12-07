@@ -226,7 +226,7 @@ fn search(s: &State, t: &Theme) -> El {
             .child(
                 SidebarRow::new("Search")
                     .icon(&parts::SEARCH)
-                    .detail("⌘K")
+                    .detail(crate::SEARCH.label())
                     .height(34.0)
                     .on_select(|s: &mut State, _: &mut Tx| s.open_search())
                     .build(k)
@@ -294,7 +294,7 @@ fn chat_row(s: &State, chat: &Chat, t: &Theme) -> El {
         },
         (None, None) => (String::new(), None),
     };
-    let time = last.map(|m| s.clock.brief(m.ts)).unwrap_or_default();
+    let time = last.map(|m| s.brief(m.ts)).unwrap_or_default();
 
     let mut said = format!("{name}, {preview}, {time}");
     if unread {
@@ -565,6 +565,16 @@ fn account(s: &State, t: &Theme, layer: &mut Vec<El>) -> El {
         .placement(Placement::TopStart)
         .min_width(200.0)
         .surface_fill(t.popover)
+        .item(
+            MenuItem::new("Settings")
+                .key("settings")
+                .icon(&parts::SETTINGS)
+                .shortcut(crate::SETTINGS.label())
+                .on_select(|s: &mut State| {
+                    s.menu = None;
+                    s.settings_open = true;
+                }),
+        )
         .item(
             MenuItem::new("Log out")
                 .key("log-out")

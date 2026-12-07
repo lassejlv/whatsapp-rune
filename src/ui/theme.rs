@@ -4,7 +4,7 @@
 
 use rune::color::hex;
 use rune::{Color, Shadow, TextStyle};
-use rune_kit::{Kit, PaletteFocus, PaletteSeed};
+use rune_kit::{Kit, PaletteFocus, PaletteSeed, SwitchLook};
 
 /// Everything a view paints with: the kit for components, and the app's own surfaces.
 pub struct Theme {
@@ -86,6 +86,17 @@ impl Theme {
         } else {
             (c("#171717"), c("#000000"), c("#FFFFFF"))
         };
+        // A switch that is on is a stone track with a 1 point stone edge and a knob in the
+        // primary's ink; off, it is the control fill with the quiet edge. Flat: no sheen.
+        k.c.bg_accent = primary;
+        k.c.knob_on = primary_ink;
+        k.metrics.switch_look = Some(SwitchLook {
+            sheen: false,
+            knob_depth: false,
+            track_border: 1.0,
+            track_border_off: ink(0.10),
+            track_border_on: primary_edge,
+        });
 
         Theme {
             dark,
@@ -159,12 +170,24 @@ impl Theme {
     }
 }
 
-/// An identity colour for an avatar, stable for a chat or person. The only hue in the app.
-pub fn identity(seed: &str, dark: bool) -> Color {
-    let hash = seed.bytes().fold(0x811c9dc5u32, |h, b| {
-        (h ^ b as u32).wrapping_mul(0x01000193)
+/// The identity hue a chat or person has: the one chosen here (an index of
+/// [`crate::profile::HUES`]), else one their address picks, so it never changes by itself.
+pub fn hue(seed: &str, chosen: Option<u8>) -> f32 {
+    let index = chosen.map(u32::from).unwrap_or_else(|| {
+        seed.bytes().fold(0x811c9dc5u32, |h, b| {
+            (h ^ b as u32).wrapping_mul(0x01000193)
+        }) % u32::from(crate::profile::HUES)
     });
-    let hue = (hash % 12) as f32 * 30.0 + 15.0;
+    index as f32 * 30.0 + 15.0
+}
+
+/// The index of the hue an address picks by itself.
+pub fn own_hue(seed: &str) -> u8 {
+    ((hue(seed, None) - 15.0) / 30.0).round() as u8
+}
+
+/// An identity colour for an avatar at `hue`. The only hue in the app.
+pub fn identity(hue: f32, dark: bool) -> Color {
     rune::oklch(
         if dark { 0.42 } else { 0.86 },
         if dark { 0.055 } else { 0.05 },
@@ -172,11 +195,7 @@ pub fn identity(seed: &str, dark: bool) -> Color {
     )
 }
 
-/// The ink on an [`identity`] fill.
-pub fn identity_ink(seed: &str, dark: bool) -> Color {
-    let hash = seed.bytes().fold(0x811c9dc5u32, |h, b| {
-        (h ^ b as u32).wrapping_mul(0x01000193)
-    });
-    let hue = (hash % 12) as f32 * 30.0 + 15.0;
+/// The ink on an [`identity`] fill, and a name written in that hue.
+pub fn identity_ink(hue: f32, dark: bool) -> Color {
     rune::oklch(if dark { 0.90 } else { 0.36 }, 0.06, hue)
 }

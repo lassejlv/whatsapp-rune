@@ -151,8 +151,8 @@ fn jpeg(picture: &RgbImage, quality: u8) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// Kinds of file that run code, install something or point somewhere else when opened.
-/// Pressing one of these shows it in Finder rather than opening it.
+/// Kinds of file that run code, install something or point somewhere else when opened, on a
+/// Mac or on Windows. Pressing one of these shows it in its folder rather than opening it.
 const RUNNABLE: &[&str] = &[
     "app",
     "command",
@@ -183,6 +183,42 @@ const RUNNABLE: &[&str] = &[
     "kext",
     "plugin",
     "xpc",
+    // Windows.
+    "exe",
+    "com",
+    "scr",
+    "pif",
+    "bat",
+    "cmd",
+    "ps1",
+    "psm1",
+    "vbs",
+    "vbe",
+    "js",
+    "jse",
+    "wsf",
+    "wsh",
+    "hta",
+    "msi",
+    "msp",
+    "msix",
+    "msixbundle",
+    "appx",
+    "appxbundle",
+    "appinstaller",
+    "application",
+    "lnk",
+    "reg",
+    "cpl",
+    "inf",
+    "chm",
+    "iso",
+    "img",
+    "vhd",
+    "vhdx",
+    "library-ms",
+    "search-ms",
+    "settingcontent-ms",
 ];
 
 /// Whether opening the file at `path` might run something rather than show it.
@@ -190,8 +226,10 @@ pub fn runs_code(path: &Path) -> bool {
     RUNNABLE.contains(&extension_of(path).as_str())
 }
 
-/// Marks a fetched file as downloaded from the internet (`com.apple.quarantine`), so
-/// Gatekeeper warns before anything in it runs, as it does for a browser download.
+/// Marks a fetched file as downloaded from the internet, so the system warns before anything in
+/// it runs, as it does for a browser download: `com.apple.quarantine` for Gatekeeper on a Mac,
+/// the Mark of the Web (a `Zone.Identifier` stream, the Internet zone) for SmartScreen and Office
+/// on Windows.
 pub fn quarantine(path: &Path) {
     #[cfg(target_os = "macos")]
     {
@@ -207,7 +245,13 @@ pub fn quarantine(path: &Path) {
             .stderr(Stdio::null())
             .status();
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
+    {
+        let mut stream = path.as_os_str().to_owned();
+        stream.push(":Zone.Identifier");
+        let _ = std::fs::write(stream, "[ZoneTransfer]\r\nZoneId=3\r\n");
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
     let _ = path;
 }
 
@@ -386,6 +430,11 @@ mod tests {
             "b.webloc",
             "c.fileloc",
             "d.pkg",
+            "Faktura.EXE",
+            "invoice.pdf.scr",
+            "setup.msi",
+            "Genvej.lnk",
+            "run.ps1",
         ] {
             assert!(runs_code(Path::new(name)), "{name}");
         }

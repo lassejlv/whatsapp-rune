@@ -11,6 +11,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::backend::{Backend, Command};
 use crate::pictures::Pictures;
+use crate::settings::Settings;
+use crate::store::Store;
 use crate::time::Clock;
 
 /// A chat's WhatsApp address ("4512345678@s.whatsapp.net", "1203…@g.us").
@@ -311,10 +313,7 @@ impl Quote {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Update {
     /// The linked account.
-    Me {
-        id: String,
-        name: String,
-    },
+    Me { id: String, name: String },
     /// A chat exists, with what is known about it.
     Chat {
         id: ChatId,
@@ -332,10 +331,7 @@ pub enum Update {
         weak: bool,
     },
     /// A message arriving now: it counts as unread unless its chat is being read.
-    Message {
-        chat: ChatId,
-        message: Message,
-    },
+    Message { chat: ChatId, message: Message },
     /// Messages from before this device was linked. They change no unread count.
     History {
         chat: ChatId,
@@ -358,9 +354,7 @@ pub enum Update {
         status: Status,
     },
     /// The chat was read, here or on another device.
-    Read {
-        chat: ChatId,
-    },
+    Read { chat: ChatId },
     /// `from_me` and `sender` say who sent the edit; only the message's author may edit it.
     /// Updates logged before they were carried have neither and are trusted.
     Edited {
@@ -395,29 +389,24 @@ pub enum Update {
         media: Media,
     },
     /// Two addresses are one person: everything under `from` belongs to `to`.
-    Alias {
-        from: String,
-        to: String,
-    },
+    Alias { from: String, to: String },
     /// A chat is muted until this Unix second (`i64::MAX` for always), or not at all (0).
-    Mute {
-        id: ChatId,
-        until: i64,
-    },
+    Mute { id: ChatId, until: i64 },
     /// A chat was pinned at this Unix second, or unpinned (0).
-    Pin {
-        id: ChatId,
-        at: i64,
-    },
+    Pin { id: ChatId, at: i64 },
     /// A chat was archived, or brought back. Archiving unpins it.
-    Archive {
-        id: ChatId,
-        archived: bool,
-    },
+    Archive { id: ChatId, archived: bool },
     /// The account's setting for whether a new message brings its chat out of the archive
     /// (WhatsApp's "keep chats archived", inverted).
-    Unarchiving {
-        on: bool,
+    Unarchiving { on: bool },
+    /// What this person changed about someone, here only: a nickname, an avatar colour.
+    /// WhatsApp never hears of it. Both `None` takes the changes back.
+    Custom {
+        id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        nickname: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hue: Option<u8>,
     },
     /// A chat's profile picture: a file in the app's avatar folder, or none.
     Avatar {
@@ -463,6 +452,21 @@ pub struct Avatar {
     pub file: Option<String>,
     pub pic: Option<String>,
     pub at: i64,
+}
+
+/// What this person changed about a chat or a person on this computer (see [`Update::Custom`]).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Custom {
+    /// Shown instead of the name WhatsApp has.
+    pub nickname: Option<String>,
+    /// One of the identity colours, by index, instead of the one the address picks.
+    pub hue: Option<u8>,
+}
+
+impl Custom {
+    pub fn is_empty(&self) -> bool {
+        self.nickname.is_none() && self.hue.is_none()
+    }
 }
 
 /// A message to tell the person about while the window is in the background.
@@ -706,6 +710,21 @@ pub struct State {
     pub unarchiving: bool,
     pub finding: Option<Finding>,
     pub sidebar: PaneState,
+    /// The profile panel at the conversation's side.
+    pub profile: PaneState,
+    /// The person the profile panel shows, when it isn't the open chat (someone in a group).
+    pub profile_of: Option<String>,
+    /// The nickname field in the profile panel.
+    pub nickname: TextEdit,
+    /// Nicknames and colours this person gave chats and people, by address.
+    pub custom: HashMap<String, Custom>,
+    /// What this person chose in Settings.
+    pub settings: Settings,
+    /// The Settings page covers the window.
+    pub settings_open: bool,
+    /// The log and settings file on disk, once they are open. Changes made only here (a
+    /// nickname, a setting) are written through it.
+    pub store: Option<Store>,
     pub menu: Option<Menu>,
     pub clock: Clock,
     /// Whether the window is the active one. Messages are only read in an active window.
@@ -768,6 +787,13 @@ impl State {
             unarchiving: false,
             finding: None,
             sidebar: PaneState::new(320.0).range(260.0, 440.0),
+            profile: PaneState::new(300.0).range(260.0, 400.0).collapsed(),
+            profile_of: None,
+            nickname: TextEdit::new(""),
+            custom: HashMap::new(),
+            settings: Settings::default(),
+            settings_open: false,
+            store: None,
             menu: None,
             clock: Clock::system(),
             focused: true,
@@ -821,7 +847,7 @@ impl State {
                     .body(&note.body)
                     .info("chat", &note.chat)
                     .reply("reply", "Message", "Send")
-                    .sound(true),
+                    .sound(self.settings.sound),
             );
             #[cfg(test)]
             self.announced.push(note);
@@ -839,7 +865,11 @@ impl State {
     }
 
     fn sync_badge(&mut self) {
-        let count = self.badge_total();
+        let count = if self.settings.badge {
+            self.badge_total()
+        } else {
+            0
+        };
         if count != self.badge
             && let Some(window) = &self.window
         {
@@ -860,6 +890,7 @@ impl State {
             return;
         };
         let body = match sender {
+            _ if !self.settings.previews => "New message".to_owned(),
             Some(sender) if c.is_group() => format!("{}: {words}", self.person(&sender)),
             _ => words,
         };
@@ -955,7 +986,10 @@ impl State {
                 let read = (message.id.clone(), message.sender.clone());
                 let now = self.clock.now;
                 // Worth a notification: it came just now, to a window that isn't in front.
-                let note = (incoming && !self.focused && message.ts >= now - RECENT)
+                let note = (incoming
+                    && !self.focused
+                    && message.ts >= now - RECENT
+                    && self.settings.notifications)
                     .then(|| (message.sender.clone(), message.preview()));
                 let unarchiving = self.unarchiving;
                 let c = self.chat(&chat);
@@ -1180,6 +1214,18 @@ impl State {
                 self.refresh_picture(&chat, &id);
             }
             Update::Alias { from, to } => self.alias(from, to),
+            Update::Custom { id, nickname, hue } => {
+                let id = self.canon(id);
+                let custom = Custom {
+                    nickname: nickname.filter(|n| !n.trim().is_empty()),
+                    hue,
+                };
+                if custom.is_empty() {
+                    self.custom.remove(&id);
+                } else {
+                    self.custom.insert(id, custom);
+                }
+            }
             Update::Avatar { id, file, pic, at } => {
                 let id = self.canon(id);
                 self.pictures
@@ -1289,6 +1335,12 @@ impl State {
         if let Some(name) = self.names.remove(&from) {
             self.names.entry(to.clone()).or_insert(name);
         }
+        if let Some(custom) = self.custom.remove(&from) {
+            self.custom.entry(to.clone()).or_insert(custom);
+        }
+        if self.profile_of.as_deref() == Some(from.as_str()) {
+            self.profile_of = Some(to.clone());
+        }
         if let Some(avatar) = self.avatars.remove(&from) {
             self.pictures.avatar(&from, None);
             if !self.avatars.contains_key(&to) {
@@ -1358,12 +1410,21 @@ impl State {
         self.order = order.into_iter().map(|(_, _, id)| id.clone()).collect();
     }
 
-    /// The name shown for a chat: its own, the person's, or their number.
+    /// The name shown for a chat: the nickname given here, its own, the person's, or their
+    /// number.
     pub fn chat_name(&self, chat: &Chat) -> String {
+        if let Some(nickname) = self.nickname_of(&chat.id) {
+            return nickname.to_owned();
+        }
+        self.whatsapp_chat_name(chat)
+    }
+
+    /// A chat's name as WhatsApp has it, without a nickname given here.
+    pub fn whatsapp_chat_name(&self, chat: &Chat) -> String {
         match &chat.name {
             Some(name) => name.clone(),
             None if chat.is_group() => "Group".to_owned(),
-            None => self.person(&chat.id),
+            None => self.whatsapp_name(&chat.id),
         }
     }
 
@@ -1377,8 +1438,22 @@ impl State {
         }
     }
 
-    /// The name shown for a person's address.
+    /// The name shown for a person's address: the nickname given here, or
+    /// [`State::whatsapp_name`].
     pub fn person(&self, id: &str) -> String {
+        match self.nickname_of(id) {
+            Some(nickname) => nickname.to_owned(),
+            None => self.whatsapp_name(id),
+        }
+    }
+
+    pub fn nickname_of(&self, id: &str) -> Option<&str> {
+        self.custom.get(id)?.nickname.as_deref()
+    }
+
+    /// A person's name as WhatsApp has it: from the address book or their phone, else their
+    /// number.
+    pub fn whatsapp_name(&self, id: &str) -> String {
         if let Some(name) = self.names.get(id) {
             return name.clone();
         }
@@ -1411,7 +1486,10 @@ impl State {
             chats.filter(|c| c.archived == self.archive_open).collect()
         } else {
             chats
-                .filter(|c| self.matches(&self.chat_name(c), &c.id, &query))
+                .filter(|c| {
+                    self.matches(&self.chat_name(c), &c.id, &query)
+                        || self.matches(&self.whatsapp_chat_name(c), &c.id, &query)
+                })
                 .collect()
         }
     }
@@ -1458,6 +1536,16 @@ impl State {
         (!known).then_some(digits)
     }
 
+    /// A message's time, on the clock Settings chose.
+    pub fn time(&self, ts: i64) -> String {
+        self.clock.time_in(ts, self.settings.clock_24h)
+    }
+
+    /// A chat row's time, on the clock Settings chose.
+    pub fn brief(&self, ts: i64) -> String {
+        self.clock.brief_in(ts, self.settings.clock_24h)
+    }
+
     pub fn current(&self) -> Option<&Chat> {
         self.selected.as_ref().and_then(|id| self.chats.get(id))
     }
@@ -1482,6 +1570,9 @@ impl State {
         self.selected = Some(id.to_owned());
         self.mark_read(id);
         self.send(Command::Avatar { id: id.to_owned() });
+        // An open profile panel follows to the chat now open.
+        self.profile_of = None;
+        self.load_nickname();
     }
 
     /// Opens the chat with a person, making it when there is none yet.
@@ -2122,6 +2213,7 @@ impl State {
     pub fn typed(&mut self) {
         if let Some(chat) = self.selected.clone()
             && !self.draft.text.is_empty()
+            && self.settings.typing
         {
             self.send(Command::Typing { chat });
         }
@@ -2218,9 +2310,10 @@ impl State {
     /// what plays or shows without asking is fetched.
     pub fn shown(&mut self, chat: &str, id: &str) {
         self.refresh_picture(chat, id);
-        let auto = self
-            .message_in(chat, id)
-            .is_some_and(|m| matches!(m.kind, Kind::Photo | Kind::Sticker | Kind::Voice));
+        let auto = self.settings.auto_download
+            && self
+                .message_in(chat, id)
+                .is_some_and(|m| matches!(m.kind, Kind::Photo | Kind::Sticker | Kind::Voice));
         if auto {
             self.fetch(chat, id);
         }
@@ -2384,6 +2477,11 @@ impl State {
             pic: a.pic.clone(),
             at: a.at,
         }));
+        out.extend(self.custom.iter().map(|(id, c)| Update::Custom {
+            id: id.clone(),
+            nickname: c.nickname.clone(),
+            hue: c.hue,
+        }));
         if self.unarchiving {
             out.push(Update::Unarchiving { on: true });
         }
@@ -2445,9 +2543,33 @@ impl State {
     /// as online only while the window is in front.
     pub fn set_focused(&mut self, focused: bool) {
         self.focused = focused;
-        self.send(Command::Presence { available: focused });
+        self.send(Command::Presence {
+            available: focused && self.settings.online,
+        });
         if let Some(open) = self.selected.clone().filter(|_| focused) {
             self.mark_read(&open);
+        }
+    }
+
+    /// Changes a setting: what it governs follows at once, and it is written to disk.
+    pub fn change_settings(&mut self, change: impl FnOnce(&mut Settings)) {
+        let before = self.settings.clone();
+        change(&mut self.settings);
+        if self.settings == before {
+            return;
+        }
+        if self.settings.online != before.online {
+            self.send(Command::Presence {
+                available: self.focused && self.settings.online,
+            });
+        }
+        if self.settings.badge != before.badge {
+            // Forget what the icon shows, so it is set again whichever way this went.
+            self.badge = u32::MAX;
+            self.sync_badge();
+        }
+        if let Some(store) = &self.store {
+            store.save_settings(&self.settings);
         }
     }
 
@@ -2483,6 +2605,11 @@ impl State {
         self.names.clear();
         self.aliases.clear();
         self.avatars.clear();
+        self.custom.clear();
+        self.profile.set_open(false);
+        self.profile_of = None;
+        self.nickname = TextEdit::new("");
+        self.settings_open = false;
         self.pictures.clear();
         self.fetching.clear();
         self.gone.clear();

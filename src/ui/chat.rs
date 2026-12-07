@@ -14,6 +14,7 @@ use rune_kit::shell::Toolbar;
 use super::parts::{self, avatar, kind_icon, status_mark, status_words};
 use super::theme::Theme;
 use crate::model::{self, Chat, Kind, Media, Message, Quote, State, Status};
+use crate::settings::Density;
 
 /// Messages from one sender this close together read as one run.
 const RUN_GAP: i64 = 5 * 60;
@@ -30,7 +31,7 @@ fn pinned(e: El, (left, top, right, bottom): Pin) -> El {
 }
 
 /// The toolbar's leading end: who this is, and one muted line. Nothing else lives up here.
-pub fn header(s: &State, t: &Theme) -> Toolbar {
+pub fn header(s: &State, t: &Theme, buttons: f32) -> Toolbar {
     let Some(chat) = s.current() else {
         return Toolbar::new();
     };
@@ -58,15 +59,38 @@ pub fn header(s: &State, t: &Theme) -> Toolbar {
                 .truncate(),
         );
     }
-    Toolbar::new().leading(
-        row()
-            .key("chat-identity")
-            .gap(10.0)
-            .center_y()
-            .min_w(0.0)
-            .child(avatar(s, t, &chat.id, &name, chat.is_group(), 30.0))
-            .child(lines),
+    // Pressing who this is opens their profile at the side, and closes it again.
+    let open = s.profile.is_open() && s.profile_of.is_none();
+    Toolbar::new().trailing(clear_of(buttons)).leading(
+        t.k.interactive(
+            row()
+                .key("chat-identity")
+                .role("button")
+                .label(format!("{name}, profile"))
+                .expanded(open)
+                .gap(10.0)
+                .center_y()
+                .min_w(0.0)
+                .h(40.0)
+                .pl(4.0)
+                .pr(10.0)
+                .radius(10.0)
+                .focusable(true)
+                .child(avatar(s, t, &chat.id, &name, chat.is_group(), 30.0))
+                .child(lines.a11y_hidden()),
+        )
+        .on_press(|s: &mut State| s.toggle_profile()),
     )
+}
+
+/// Room at a toolbar's trailing end for the window buttons the title bar carries there (`buttons`
+/// points from the window's edge), less the frame and the toolbar's own padding.
+pub fn clear_of(buttons: f32) -> El {
+    rune::el()
+        .key("window-buttons")
+        .w((buttons - 8.0 - 12.0).max(0.0))
+        .h(1.0)
+        .a11y_hidden()
 }
 
 pub fn conversation(s: &State, t: &Rc<Theme>) -> El {
@@ -121,6 +145,69 @@ fn messages(s: &State, chat: &Chat, t: &Rc<Theme>) -> El {
         .scroll_edge_fade(12.0)
         .child(earlier(s, chat, t))
         .child(rows)
+        .child(typing(s, chat, t))
+}
+
+/// While someone is typing: a bubble where their message will land, with three dots that
+/// brighten in turn, and in a group the name of who it is.
+fn typing(s: &State, chat: &Chat, t: &Theme) -> El {
+    let slot = col().key("typing-row").w_full().px(20.0);
+    let Some((who, _)) = &chat.typing else {
+        return slot;
+    };
+    let group = chat.is_group();
+    let words = if group {
+        format!("{} is typing", s.person(who))
+    } else {
+        format!("{} is typing", s.chat_name(chat))
+    };
+    // One loop for the three dots, each a third of the way behind the one before, so the wave
+    // runs left to right and comes round without a jump. Reduce Motion holds them still.
+    const WAVE: &[(f32, f32)] = &[(0.0, 0.3), (0.2, 1.0), (0.45, 0.3), (1.0, 0.3)];
+    let dot = |i: usize| {
+        rune::el()
+            .key(format!("dot-{i}"))
+            .size(7.0, 7.0)
+            .radius(3.5)
+            .fill(t.text_2)
+            .cycle(rune::Cycle {
+                period: 1.2,
+                phase: i as f32 * 0.15,
+                stops: WAVE,
+                still: 0.6,
+                fps: rune::Cycle::DISPLAY_RATE,
+            })
+    };
+    let dots = row()
+        .key("dots")
+        .h(20.0)
+        .gap(4.0)
+        .center_y()
+        .child(dot(0))
+        .child(dot(1))
+        .child(dot(2));
+    let mut bubble = col()
+        .key("typing")
+        .px(12.0)
+        .py(8.0)
+        .gap(4.0)
+        .fill(t.card)
+        .corners([16.0, 16.0, 16.0, 5.0])
+        .a11y_hidden();
+    if group {
+        bubble = bubble.child(
+            text(s.person(who))
+                .key("typing-name")
+                .font(t.font(12.0, 500.0))
+                .color(super::theme::identity_ink(parts::hue_of(s, who), t.dark))
+                .truncate(),
+        );
+    }
+    slot.role("status")
+        .label(words)
+        .pt(10.0)
+        .pb(8.0)
+        .child(row().w_full().child(bubble.child(dots)))
 }
 
 /// The way further back: the phone is asked for what came before the first message here.
@@ -238,11 +325,7 @@ fn meta(s: &State, m: &Message, t: &Theme, light: bool) -> El {
     if m.edited {
         meta = meta.child(text("Edited").font(t.font(11.0, 400.0)).color(ink));
     }
-    meta = meta.child(
-        text(s.clock.time(m.ts))
-            .font(t.numeric(11.0, 400.0))
-            .color(ink),
-    );
+    meta = meta.child(text(s.time(m.ts)).font(t.numeric(11.0, 400.0)).color(ink));
     if m.from_me {
         meta = meta.child(if light {
             status_mark(t, m.status, 13.0).color(ink)
@@ -263,8 +346,9 @@ fn line(
     t: &Theme,
 ) -> El {
     let mine = m.from_me;
+    let compact = s.settings.density == Density::Compact;
     let who = s.author(mine, m.sender.as_deref(), chat);
-    let mut said = format!("{who}: {}, {}", m.preview(), s.clock.time(m.ts));
+    let mut said = format!("{who}: {}, {}", m.preview(), s.time(m.ts));
     if mine {
         said.push_str(&format!(", {}", status_words(m.status)));
     }
@@ -321,7 +405,9 @@ fn line(
         .pt(if new_day {
             0.0
         } else if starts {
-            10.0
+            if compact { 6.0 } else { 10.0 }
+        } else if compact {
+            1.0
         } else {
             2.0
         });
@@ -337,13 +423,17 @@ fn bubble(s: &State, chat: &Chat, m: &Message, starts: bool, ends: bool, t: &The
         .filter(|x| !x.path.is_empty() || x.file.is_some());
     let pictured = media.filter(|_| m.kind.pictured());
     let sticker = pictured.is_some() && m.kind == Kind::Sticker;
+    let (size, line_height) = s.settings.text_size.body();
     let pad = if pictured.is_some() {
         (4.0, 4.0)
+    } else if s.settings.density == Density::Compact {
+        (10.0, 6.0)
     } else {
         (12.0, 8.0)
     };
 
-    let mut b = col().key("bubble").max_w(540.0).gap(4.0);
+    // A bubble narrows with a narrow pane rather than spilling out of it.
+    let mut b = col().key("bubble").w_fit().max_w(540.0).gap(4.0);
     if !sticker {
         b = b
             .px(pad.0)
@@ -365,12 +455,18 @@ fn bubble(s: &State, chat: &Chat, m: &Message, starts: bool, ends: bool, t: &The
         && starts
         && let Some(sender) = &m.sender
     {
+        // Pressing who wrote it opens their profile.
+        let who = sender.clone();
         b = b.child(inset(
             text(s.person(sender))
                 .key("sender")
+                .role("button")
+                .label(format!("{}, profile", s.person(sender)))
                 .font(t.font(12.0, 500.0))
-                .color(super::theme::identity_ink(sender, t.dark))
-                .truncate(),
+                .color(super::theme::identity_ink(parts::hue_of(s, sender), t.dark))
+                .truncate()
+                .cursor(rune::Cursor::Pointer)
+                .on_press(move |s: &mut State| s.open_profile(&who)),
         ));
     }
     if m.forwarded && m.kind != Kind::Deleted {
@@ -415,7 +511,7 @@ fn bubble(s: &State, chat: &Chat, m: &Message, starts: bool, ends: bool, t: &The
                     .gap(6.0)
                     .center_y()
                     .child(icon(glyph, 15.0).color(t.text_2))
-                    .child(text(m.kind.label()).font(t.font(14.0, 400.0)).color(
+                    .child(text(m.kind.label()).font(t.font(size, 400.0)).color(
                         if m.kind == Kind::Deleted {
                             t.text_3
                         } else {
@@ -440,7 +536,7 @@ fn bubble(s: &State, chat: &Chat, m: &Message, starts: bool, ends: bool, t: &The
         b = b.child(inset(
             text(m.text.clone())
                 .key("text")
-                .font(t.font(14.0, 400.0).lh(20.0))
+                .font(t.font(size, 400.0).lh(line_height))
                 .color(ink)
                 .wrap()
                 .selectable(true)
@@ -482,17 +578,20 @@ fn quoted(s: &State, chat: &Chat, quote: &Quote, t: &Theme) -> El {
                 .min_w(0.0)
                 .shrink()
                 .a11y_hidden()
+                // One clamped line each rather than truncated: a clamped line can narrow to a
+                // word, so a narrow pane narrows the quote instead of the quote widening the
+                // bubble past the pane.
                 .child(
                     text(author)
                         .font(t.font(12.0, 500.0))
                         .color(t.text_2)
-                        .truncate(),
+                        .max_lines(1),
                 )
                 .child(
                     text(quote.preview())
                         .font(t.font(13.0, 400.0))
                         .color(t.text_2)
-                        .truncate(),
+                        .max_lines(1),
                 ),
         )
         .on_press_tx(move |_: &mut State, tx: &mut Tx| tx.scroll_into_view(to.clone()))
@@ -1025,8 +1124,8 @@ fn staged(s: &State, t: &Theme) -> El {
     strip
 }
 
-/// The composer holds the message field, attach and send. Return sends; Shift-Return breaks
-/// the line.
+/// The composer holds the message field, attach and send. Return sends and Shift-Return breaks
+/// the line, or (as Settings chooses) Return breaks the line and ⌘Return sends.
 fn composer(s: &State, chat: &Chat, t: &Theme) -> El {
     let k = &t.k;
     let editing_now = s.editing.is_some();
@@ -1037,6 +1136,7 @@ fn composer(s: &State, chat: &Chat, t: &Theme) -> El {
         .label(format!("Message {}", s.chat_name(chat)))
         .auto_grow(1, 8)
         .width(None)
+        .return_inserts_newline(!s.settings.enter_sends)
         .on_edit(|s: &mut State| &mut s.draft)
         .on_change(|s: &mut State, _: &mut Tx| s.typed())
         .on_input_paste(|s: &mut State, content, _: &mut Tx| s.paste(content))
