@@ -276,6 +276,7 @@ pub(super) async fn carry_out(
             | Command::Typing { .. }
             | Command::Find { .. }
             | Command::Earlier { .. }
+            | Command::Group(_)
             | Command::Avatar { .. } => {}
         }
     }

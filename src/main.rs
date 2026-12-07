@@ -13,6 +13,7 @@
 mod backend;
 mod calls;
 mod files;
+mod groups;
 mod model;
 mod pictures;
 mod profile;
@@ -76,7 +77,8 @@ fn setup(s: &mut State, waker: rune::Waker) {
 fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     let sound = s.tick_sound(tx);
     let devices = s.take_audio_devices();
-    s.tick_call(now, tx) || sound || devices
+    let copied = s.tick_groups(tx);
+    s.tick_call(now, tx) || sound || devices || copied
 }
 
 fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
@@ -1085,7 +1087,13 @@ mod tests {
         use crate::model::Finding;
         use crate::sample::JORGEN;
         let mut rt = runtime(linked());
-        tap(&mut rt, "new-chat");
+        // The plus offers a new chat or a new group.
+        let new_chat = |rt: &mut Runtime<State>| {
+            tap(rt, "new-chat");
+            rt.resolve_popup(Some("chat")).expect("the plus's menu");
+            settle(rt);
+        };
+        new_chat(&mut rt);
         assert!(rt.state.searching);
         rt.paste("jørgen");
         settle(&mut rt);
@@ -1094,7 +1102,7 @@ mod tests {
         assert!(!rt.state.searching);
         assert!(rt.find("draft").is_some(), "the new chat can be written in");
 
-        tap(&mut rt, "new-chat");
+        new_chat(&mut rt);
         rt.paste("+45 61 22 33 44");
         settle(&mut rt);
         tap(&mut rt, "number");

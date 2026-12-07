@@ -11,7 +11,6 @@ use tokio::sync::mpsc::UnboundedSender;
 use tokio::time::sleep;
 use whatsapp_rust::Jid;
 use whatsapp_rust::prelude::*;
-use whatsapp_rust::wacore::stanza::groups::GroupNotificationAction;
 use whatsapp_rust::wacore::types::events::Event;
 use whatsapp_rust::wacore::types::presence::{ChatActivity, ReceiptType};
 use whatsapp_rust::wacore_binary::JidExt;
@@ -94,6 +93,7 @@ impl Session {
                     .spawn(earlier(client, handle, shared, (chat, id, from_me, ts)));
             }
             Command::Avatar { id } => self.want(id, false),
+            Command::Group(action) => self.group(action),
             Command::Call { chat, audio, video } => {
                 let shared = self.shared.clone();
                 self.shared
@@ -286,15 +286,7 @@ impl Session {
                     }]);
                 }
             }
-            Event::GroupUpdate(group) => {
-                if let GroupNotificationAction::Subject { subject, .. } = &*group.action {
-                    self.emit(vec![Update::Chat {
-                        id: group.group_jid.to_non_ad_string(),
-                        name: Some(subject.clone()),
-                        unread: None,
-                    }]);
-                }
-            }
+            Event::GroupUpdate(group) => self.group_update(group).await,
             Event::MuteUpdate(mute) => {
                 let id = self.chat(&mute.jid, None).await;
                 let until = match (mute.action.muted, mute.action.mute_end_timestamp) {
@@ -388,6 +380,7 @@ impl Session {
             Event::PictureUpdate(picture) => {
                 let chat = self.chat(&picture.jid, None).await;
                 self.want(chat, true);
+                self.group_picture(picture).await;
             }
             Event::MarkChatAsReadUpdate(mark) => {
                 if mark.action.read == Some(true) {

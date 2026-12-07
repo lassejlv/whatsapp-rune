@@ -6,6 +6,7 @@ pub mod audio;
 mod avatars;
 mod calls;
 mod connection;
+mod groups;
 mod history;
 mod incoming;
 mod media;
@@ -149,6 +150,8 @@ pub enum Command {
     Presence {
         available: bool,
     },
+    /// Fetch, make or change a group (see [`crate::groups::Action`]).
+    Group(crate::groups::Action),
     Logout,
 }
 
@@ -160,6 +163,13 @@ pub struct Backend {
 impl Backend {
     pub fn send(&self, command: Command) {
         let _ = self.tx.send(command);
+    }
+
+    /// A connection that carries nothing out: a test reads what the window asked of it.
+    #[cfg(test)]
+    pub fn listening() -> (Backend, mpsc::UnboundedReceiver<Command>) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        (Backend { tx }, rx)
     }
 }
 

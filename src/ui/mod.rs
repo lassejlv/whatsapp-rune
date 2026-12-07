@@ -2,6 +2,7 @@
 
 mod call;
 mod chat;
+mod groups;
 mod link;
 mod parts;
 mod picker;
@@ -38,6 +39,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
 
 fn shell(s: &State, cx: &mut Cx<State>, t: &Rc<Theme>, layer: &mut Vec<El>) -> El {
     let k = &t.k;
+    groups::dialogs(s, t, layer);
     let view = SplitView::new(chat::conversation(s, t))
         .sidebar(
             &s.sidebar,
