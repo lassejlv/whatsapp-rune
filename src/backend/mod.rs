@@ -16,6 +16,7 @@ mod protocol;
 pub mod record;
 mod send;
 mod session;
+mod status;
 pub mod video;
 mod worker;
 
@@ -155,6 +156,8 @@ pub enum Command {
     Presence {
         available: bool,
     },
+    /// Fetch a status update's file, or say one was viewed (see [`crate::status::Ask`]).
+    Story(crate::status::Ask),
     Logout,
     /// Answer a poll with these options, by place and by name (none takes the answer back),
     /// at this Unix millisecond. The window already shows it.

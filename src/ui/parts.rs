@@ -63,6 +63,7 @@ icons! {
     SCREEN_SHARE = "wa-screen-share", r#"<rect x="3" y="3" width="18" height="13" rx="3"/><path d="M12 16V20"/><path d="M8 20H16"/><path d="M12 12V7"/><path d="M9 10L12 7L15 10"/>"#;
     LOG_OUT = "wa-log-out", r#"<path d="M10 4H7a3 3 0 0 0-3 3v10a3 3 0 0 0 3 3h3"/><path d="M10 12H20"/><path d="M16 8L20 12L16 16"/>"#;
     TRASH = "wa-trash", r#"<path d="M4 6H20"/><path d="M9 6V5a2 2 0 0 1 2-2h2a2 2 0 0 1 2 2v1"/><path d="M6 6v11a3 3 0 0 0 3 3h6a3 3 0 0 0 3-3V6"/>"#;
+    STORY = "wa-story", r#"<path d="M14.33 3.31A9 9 0 0 1 20.69 9.67"/><path d="M20.69 14.33A9 9 0 0 1 14.33 20.69"/><path d="M9.67 20.69A9 9 0 0 1 3.31 14.33"/><path d="M3.31 9.67A9 9 0 0 1 9.67 3.31"/><circle cx="12" cy="12" r="5"/>"#;
 }
 
 solid_icons! {

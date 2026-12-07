@@ -267,6 +267,18 @@ pub const SCENES: &[Scene] = &[
         }
         s.poll_typed();
     }),
+    ("status", |s| {
+        open(s, ASTRID);
+        *s = with_stories(std::mem::replace(s, State::new()));
+        s.open_status();
+    }),
+    ("status-view", |s| {
+        open(s, ASTRID);
+        *s = with_stories(std::mem::replace(s, State::new()));
+        s.open_status();
+        s.view_story(ASTRID);
+        s.wait_stories();
+    }),
     ("call-ringing", |s| {
         open(s, GROUP);
         s.call_ringing("sample-call", ASTRID, None, false);
@@ -748,6 +760,176 @@ fn with_polls(s: &mut State) {
         ],
         earlier: false,
     });
+}
+
+/// Status updates from the last day: Astrid's morning photo and a text after one already
+/// viewed, Mads's text and Søren's video not viewed yet; Freja's and Mor's viewed.
+pub fn with_stories(mut s: State) -> State {
+    use crate::status::{Change, Font, Story};
+    let post = |who: &str, story: Story| {
+        Update::Story(Change::Posted {
+            who: who.into(),
+            story,
+        })
+    };
+    let photo = |id: &str, ago: i64, w: u32, h: u32, picture: Vec<u8>, caption: &str| Story {
+        id: id.into(),
+        ts: NOW - ago,
+        kind: Kind::Photo,
+        text: caption.into(),
+        media: Some(Media {
+            w,
+            h,
+            mime: "image/jpeg".into(),
+            thumb: Some(to_base64(&picture)),
+            ..Media::default()
+        }),
+        ..Story::default()
+    };
+    let written = |id: &str, ago: i64, words: &str, background: u32, font: Font| Story {
+        id: id.into(),
+        ts: NOW - ago,
+        kind: Kind::Text,
+        text: words.into(),
+        background: Some(background),
+        font,
+        ..Story::default()
+    };
+    let mut video = photo(
+        "so1",
+        3 * HOUR + 10 * MIN,
+        1280,
+        960,
+        field(),
+        "Første tur i år",
+    );
+    video.kind = Kind::Video;
+    if let Some(media) = video.media.as_mut() {
+        media.secs = 12;
+        media.mime = "video/mp4".into();
+    }
+    s.apply_all([
+        post(
+            ASTRID,
+            written(
+                "as0",
+                55 * MIN,
+                "Kaffe på altanen før alle vågner",
+                0xFF6B5A4A,
+                Font::Plain,
+            ),
+        ),
+        post(
+            ASTRID,
+            photo(
+                "as1",
+                40 * MIN,
+                720,
+                1280,
+                harbour(),
+                "Havnen i morges, helt stille",
+            ),
+        ),
+        post(
+            ASTRID,
+            written(
+                "as2",
+                18 * MIN,
+                "Hvem vil med på loppemarked på lørdag?",
+                0xFF3E5C4A,
+                Font::Plain,
+            ),
+        ),
+        post(
+            MADS,
+            written(
+                "ma1",
+                2 * HOUR,
+                "12 km rundt om søerne. Benene kan mærke det",
+                0xFF8C5A3C,
+                Font::Bold,
+            ),
+        ),
+        post(SOREN, video),
+        post(
+            FREJA,
+            written(
+                "fr1",
+                5 * HOUR,
+                "Første frost i haven",
+                0xFF4A5560,
+                Font::Plain,
+            ),
+        ),
+        post(
+            MOR,
+            written(
+                "mo1",
+                9 * HOUR,
+                "Husk at ringe til farmor på søndag",
+                0xFF5B5148,
+                Font::Script,
+            ),
+        ),
+        Update::Story(Change::Seen {
+            ids: vec!["as0".into(), "fr1".into(), "mo1".into()],
+        }),
+    ]);
+    s
+}
+
+/// A harbour at dawn: one sailboat on still water, for a status photo.
+fn harbour() -> Vec<u8> {
+    jpeg(720, 1280, |x, y| {
+        let horizon = 760.0;
+        let sun = (x - 470.0).hypot(y - 610.0) < 70.0;
+        let hull = y > 700.0
+            && y < 742.0
+            && x > 230.0 + (y - 700.0) * 0.5
+            && x < 470.0 - (y - 700.0) * 0.5;
+        let mast = (x - 340.0).abs() < 3.0 && y > 380.0 && y < 700.0;
+        let sail = y > 400.0 && y < 690.0 && x > 346.0 && x < 346.0 + (y - 400.0) * 0.42;
+        let jib = y > 440.0 && y < 690.0 && x < 334.0 && x > 334.0 - (y - 440.0) * 0.3;
+        let ripple = y > horizon
+            && ((y - horizon) / 9.0).sin().abs() < 0.12
+            && ((x / 40.0) + y / 23.0).sin() > 0.6;
+        let t = y / horizon;
+        if mast || hull {
+            [40, 44, 50]
+        } else if sail || jib {
+            [244, 240, 232]
+        } else if sun {
+            [250, 228, 190]
+        } else if y < horizon {
+            let lerp = |a: f32, b: f32| (a + (b - a) * t) as u8;
+            [lerp(176.0, 238.0), lerp(196.0, 206.0), lerp(214.0, 186.0)]
+        } else if ripple {
+            [196, 186, 172]
+        } else {
+            let d = ((y - horizon) / (1280.0 - horizon)).min(1.0);
+            let lerp = |a: f32, b: f32| (a + (b - a) * d) as u8;
+            [lerp(150.0, 52.0), lerp(160.0, 84.0), lerp(170.0, 104.0)]
+        }
+    })
+}
+
+/// A field with one tree, for a status photo.
+fn field() -> Vec<u8> {
+    jpeg(1280, 960, |x, y| {
+        let crown = (x - 820.0).hypot((y - 430.0) * 1.2) < 150.0;
+        let trunk = (x - 820.0).abs() < 14.0 && y > 500.0 && y < 640.0;
+        let hill = 600.0 + 40.0 * (x / 300.0).sin();
+        if crown {
+            [62, 96, 66]
+        } else if trunk {
+            [74, 60, 48]
+        } else if y > hill {
+            let row = ((y - hill) / 18.0) as i32 % 2 == 0;
+            if row { [158, 170, 92] } else { [146, 160, 84] }
+        } else {
+            [214, 226, 232]
+        }
+    })
 }
 
 /// A few stickers and GIFs from a week ago, in the group and with Astrid: what the picker
