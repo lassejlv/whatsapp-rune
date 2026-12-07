@@ -65,8 +65,9 @@ impl Session {
                 kind,
                 text,
                 media,
-                detail,
+                mut detail,
             } => {
+                super::polls::keep_key(&mut detail, message, &source.sender);
                 self.want(chat.clone(), false);
                 Update::Message {
                     chat,
@@ -113,6 +114,11 @@ impl Session {
                 who: sender.unwrap_or_else(|| ME.to_owned()),
                 emoji,
             },
+            // Only the window has the poll's secret: the vote goes there to be opened.
+            Content::Vote(ballot) => {
+                self.vote_came(chat, sender, info, ballot);
+                return;
+            }
         });
     }
 

@@ -124,6 +124,11 @@ impl Session {
                 self.shared
                     .spawn(fetch_favorite(client, handle, store, shared, kind, media));
             }
+            Command::OpenVotes { votes } => {
+                let store = self.store.clone();
+                self.shared
+                    .spawn(super::polls::open(client, handle, store, votes));
+            }
             Command::Send {
                 chat,
                 message,

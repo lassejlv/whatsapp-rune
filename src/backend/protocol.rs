@@ -32,6 +32,8 @@ pub(super) enum Content {
         id: String,
         emoji: String,
     },
+    /// An answer to a poll, sealed to it.
+    Vote(super::polls::Ballot),
 }
 
 /// The latest time a message may claim: the end of year 9999. Later ones are garbage, and
@@ -92,8 +94,8 @@ macro_rules! stored {
     };
 }
 
-/// Reads a protocol message as something a chat shows. `None` for what it doesn't show:
-/// key exchanges, poll votes and other bookkeeping.
+/// Reads a protocol message as something a chat shows, or a vote in a poll. `None` for what
+/// it doesn't show: key exchanges and other bookkeeping.
 pub(super) fn content(message: &wa::Message) -> Option<Content> {
     use wa::message::protocol_message::Type;
     let m = message.get_base_message();
@@ -117,6 +119,9 @@ pub(super) fn content(message: &wa::Message) -> Option<Content> {
             id: reaction.key.as_option().and_then(|k| k.id.clone())?,
             emoji: reaction.text.clone().unwrap_or_default(),
         });
+    }
+    if let Some(ballot) = super::polls::ballot(m) {
+        return Some(Content::Vote(ballot));
     }
     let caption = || m.get_caption().unwrap_or_default().to_owned();
     let some = |text: &Option<String>| text.clone().unwrap_or_default();
@@ -264,10 +269,16 @@ pub(super) fn content(message: &wa::Message) -> Option<Content> {
             0 => options.len() as u32,
             n => n.min(options.len() as u32),
         };
+        // Its secret and maker are filled in where who sent it is known.
         return detailed(
             Kind::Poll,
             some(&poll.name),
-            Detail::Poll { options, choose },
+            Detail::Poll {
+                options,
+                choose,
+                votes: Vec::new(),
+                key: None,
+            },
         );
     }
     if m.call.is_set() || m.call_log_messsage.is_set() || m.scheduled_call_creation_message.is_set()
@@ -631,6 +642,8 @@ mod tests {
                 Some(Detail::Poll {
                     options: vec!["Lørdag".into(), "Søndag".into(), "Begge".into()],
                     choose: 3,
+                    votes: Vec::new(),
+                    key: None,
                 })
             )
         );

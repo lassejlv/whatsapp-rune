@@ -50,9 +50,17 @@ pub(super) async fn carry_out(
                 };
                 let source = message.media.as_ref().and_then(|m| m.file.clone());
                 let mut changed = false;
+                let mut learned = Vec::new();
                 let sent = timeout(
                     limit,
-                    deliver(&client, &shared, &chat, &message, &mut changed),
+                    deliver(
+                        &client,
+                        &shared,
+                        &chat,
+                        &message,
+                        &mut changed,
+                        &mut learned,
+                    ),
                 )
                 .await
                 .ok()
@@ -82,6 +90,7 @@ pub(super) async fn carry_out(
                             id,
                             ts: now(),
                         });
+                        updates.append(&mut learned);
                         replaced.then_some(source).flatten()
                     }
                     None => {
@@ -264,6 +273,20 @@ pub(super) async fn carry_out(
                 let _ = timeout(SEND_TIMEOUT, client.logout()).await;
                 shared.logged_out.notify_one();
             }
+            Command::Vote {
+                chat,
+                id,
+                key,
+                picked,
+                names,
+                at,
+            } => {
+                let vote =
+                    super::polls::vote(&client, &store, (chat, id), key, (picked, names), at);
+                if !matches!(timeout(SEND_TIMEOUT, vote).await, Ok(true)) {
+                    note("vote failed");
+                }
+            }
             // These never wait behind a send: the session routes them elsewhere.
             Command::Fetch { .. }
             | Command::FetchFavorite { .. }
@@ -276,7 +299,8 @@ pub(super) async fn carry_out(
             | Command::Typing { .. }
             | Command::Find { .. }
             | Command::Earlier { .. }
-            | Command::Avatar { .. } => {}
+            | Command::Avatar { .. }
+            | Command::OpenVotes { .. } => {}
         }
     }
 }
