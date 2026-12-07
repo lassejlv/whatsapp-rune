@@ -6,6 +6,7 @@ pub mod audio;
 mod avatars;
 mod calls;
 mod connection;
+mod ephemeral;
 mod history;
 mod incoming;
 mod media;
@@ -36,6 +37,9 @@ use crate::time::Clock;
 use connection::run;
 
 /// What the UI asks of the connection.
+// A send carries its message, and one waits in the queue only until it goes: boxing it would
+// cost an allocation each for nothing.
+#[allow(clippy::large_enum_variant)]
 pub enum Command {
     /// Send this pending message; its id is the local one until WhatsApp gives it another.
     /// `again` when it failed before and is already in the log.
@@ -144,6 +148,18 @@ pub enum Command {
     /// Mute this side of the call in progress, or unmute it.
     MuteCall {
         muted: bool,
+    },
+    /// Set a chat's disappearing-messages timer, in seconds (0 for off). The window shows it
+    /// already, with `change`; `was` is what it goes back to if WhatsApp refuses.
+    SetTimer {
+        chat: String,
+        secs: u32,
+        was: u32,
+        change: crate::ephemeral::Change,
+    },
+    /// Ask a group's timer, and whether this account may change it.
+    AskTimer {
+        chat: String,
     },
     /// Show the account as online, or stop.
     Presence {

@@ -32,6 +32,10 @@ pub(super) enum Content {
         id: String,
         emoji: String,
     },
+    /// The chat's disappearing-messages timer was set, in seconds (0 for off).
+    Timer {
+        secs: u32,
+    },
 }
 
 /// The latest time a message may claim: the end of year 9999. Later ones are garbage, and
@@ -98,6 +102,11 @@ pub(super) fn content(message: &wa::Message) -> Option<Content> {
     use wa::message::protocol_message::Type;
     let m = message.get_base_message();
     if let Some(protocol) = m.protocol_message.as_option() {
+        // Unlike the others, a new timer names no message.
+        if protocol.r#type == Some(Type::EPHEMERAL_SETTING) {
+            let secs = protocol.ephemeral_expiration.unwrap_or(0);
+            return Some(Content::Timer { secs });
+        }
         let id = protocol.key.as_option().and_then(|k| k.id.clone())?;
         return match protocol.r#type {
             Some(Type::REVOKE) => Some(Content::Revoke { id }),

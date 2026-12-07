@@ -62,6 +62,8 @@ icons! {
     VIDEO_OFF = "wa-video-off", r#"<path d="M11.66 6L12 6C13.66 6 15 7.34 15 9L15 9.34M14.76 16.18C14.34 17.15 13.42 17.86 12.33 17.98M12.33 17.98C12.22 17.99 12.11 18 12 18L6 18C4.34 18 3 16.66 3 15L3 9C3 8.89 3.01 8.78 3.02 8.67M3.02 8.67C3.14 7.58 3.85 6.66 4.82 6.24"/><path d="M15.44 9.78L18.83 8.09C19.29 7.86 19.85 7.88 20.29 8.16C20.73 8.43 21 8.91 21 9.43L21 14.57C21 14.79 20.95 15.01 20.86 15.2"/><path d="M3 3L21 21"/>"#;
     SCREEN_SHARE = "wa-screen-share", r#"<rect x="3" y="3" width="18" height="13" rx="3"/><path d="M12 16V20"/><path d="M8 20H16"/><path d="M12 12V7"/><path d="M9 10L12 7L15 10"/>"#;
     LOG_OUT = "wa-log-out", r#"<path d="M10 4H7a3 3 0 0 0-3 3v10a3 3 0 0 0 3 3h3"/><path d="M10 12H20"/><path d="M16 8L20 12L16 16"/>"#;
+    TIMER = "wa-timer", r#"<circle cx="12" cy="14" r="7"/><path d="M10 3H14"/><path d="M12 3V7"/><path d="M12 14L14.5 11.5"/>"#;
+    ONCE = "wa-once", r#"<circle cx="12" cy="12" r="9"/><path d="M10 9L12 7V17"/>"#;
 }
 
 solid_icons! {

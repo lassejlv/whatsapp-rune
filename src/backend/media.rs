@@ -85,7 +85,7 @@ pub(super) async fn attach(
         .upload(out.bytes, kind_of, UploadOptions::default())
         .await
         .ok()?;
-    let stored = Media {
+    let mut stored = Media {
         path: upload.direct_path.clone(),
         key: to_base64(&upload.media_key),
         sha: to_base64(&upload.file_sha256),
@@ -102,7 +102,7 @@ pub(super) async fn attach(
     };
     let caption = Some(message.text.clone()).filter(|t| !t.is_empty());
     let context = context.map(Box::new);
-    let wire = match kind {
+    let mut wire = match kind {
         Kind::Photo => {
             let mut options = ImageOptions::default().with_mimetype(out.mime);
             if let Some(caption) = caption {
@@ -164,6 +164,9 @@ pub(super) async fn attach(
             document_message(upload, options)
         }
     };
+    if message.is_view_once() && matches!(kind, Kind::Photo | Kind::Video | Kind::Voice) {
+        super::ephemeral::seal(&mut wire, &mut stored, &shared.folders.media);
+    }
     Some((wire, stored))
 }
 

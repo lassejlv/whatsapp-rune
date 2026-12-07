@@ -92,7 +92,7 @@ pub(super) async fn deliver(
         context.is_forwarded = Some(true);
         context.forwarding_score = Some(1);
     }
-    let (wire, media) = match (message.kind, &message.media, message.detail.as_deref()) {
+    let (mut wire, media) = match (message.kind, &message.media, message.detail.as_deref()) {
         // A poll is always a new one: it needs its own secret for the votes.
         (Kind::Poll, _, Some(Detail::Poll { options, choose })) => {
             let polls = client.polls();
@@ -141,6 +141,8 @@ pub(super) async fn deliver(
         }
         _ => (text_message(&message.text, context), None),
     };
+    // In a chat with a timer, the message says so, so every phone deletes it in time.
+    super::ephemeral::stamp(&mut wire, message);
     // Kept for one more try, should the person's security code have changed.
     let again = wire.clone();
     let sent = match client.send_message(to.clone(), wire).await {

@@ -68,6 +68,7 @@ impl Session {
                 detail,
             } => {
                 self.want(chat.clone(), false);
+                let ephemeral = super::ephemeral::of(message, kind, media.as_ref());
                 Update::Message {
                     chat,
                     message: Message {
@@ -89,6 +90,7 @@ impl Session {
                         edited: false,
                         forwarded: forwarded(message),
                         detail,
+                        ephemeral,
                     },
                 }
             }
@@ -112,6 +114,16 @@ impl Session {
                 id,
                 who: sender.unwrap_or_else(|| ME.to_owned()),
                 emoji,
+            },
+            Content::Timer { secs } => Update::Timer {
+                chat,
+                secs,
+                change: Some(crate::ephemeral::Change {
+                    id: info.id.to_string(),
+                    from_me,
+                    sender: sender.filter(|_| group),
+                    ts: info.timestamp.as_secs(),
+                }),
             },
         });
     }

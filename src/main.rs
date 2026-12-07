@@ -12,6 +12,7 @@
 
 mod backend;
 mod calls;
+mod ephemeral;
 mod files;
 mod model;
 mod pictures;
@@ -76,7 +77,8 @@ fn setup(s: &mut State, waker: rune::Waker) {
 fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     let sound = s.tick_sound(tx);
     let devices = s.take_audio_devices();
-    s.tick_call(now, tx) || sound || devices
+    let viewer = s.tick_viewer(tx);
+    s.tick_call(now, tx) || sound || devices || viewer
 }
 
 fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
@@ -2046,6 +2048,9 @@ mod tests {
         assert_eq!(rt.state.custom[MADS].hue, Some(3));
         tap(&mut rt, "profile-back");
         assert_eq!(rt.state.profile_id(), Some(GROUP));
+        // The people are further down the panel.
+        rt.update(|_, tx| tx.scroll_into_view(format!("person-{MADS}")));
+        settle(&mut rt);
         tap(&mut rt, &format!("person-{MADS}"));
         tap(&mut rt, "profile-message");
         assert_eq!(rt.state.selected.as_deref(), Some(MADS));
@@ -2297,5 +2302,203 @@ mod tests {
             rt.system_materials().is_empty(),
             "reduced transparency falls back to solid fill"
         );
+    }
+
+    /// A small PNG written to `path`.
+    fn png(path: &std::path::Path) {
+        let rgba: Vec<u8> = (0..16u8).flat_map(|i| [i * 15, 80, 200, 255]).collect();
+        let image = rune::ClipboardImage::from_rgba(4, 4, &rgba).expect("a png");
+        std::fs::write(path, image.png()).expect("a file");
+    }
+
+    #[test]
+    fn a_timed_chat_shows_its_timer_and_the_profile_picks_another() {
+        use crate::ephemeral::TIMERS;
+        let mut state = linked();
+        state.select(ASTRID);
+        let mut rt = runtime(state);
+        assert!(rt.find("chat-timer").is_none());
+        tap(&mut rt, "chat-identity");
+        assert!(rt.find("profile-timer").is_some());
+        assert!(
+            rt.accessibility_json()
+                .to_string()
+                .contains("Disappearing messages: Off")
+        );
+        tap(&mut rt, "profile-timer");
+        let menu = rt.popup_menu().expect("a picker").clone();
+        for secs in TIMERS {
+            assert!(menu.find(&secs.to_string()).is_some(), "{secs} is offered");
+        }
+        rt.resolve_popup(Some("604800"))
+            .expect("the picker answers");
+        settle(&mut rt);
+        assert_eq!(rt.state.timer_of(ASTRID), TIMERS[2]);
+        assert!(
+            rt.find("chat-timer").is_some(),
+            "the header shows the timer"
+        );
+        let tree = rt.accessibility_json().to_string();
+        for words in [
+            "Disappearing messages: 7 days",
+            "You turned on disappearing messages. New messages will disappear after 7 days.",
+        ] {
+            assert!(tree.contains(words), "the tree names {words:?}");
+        }
+        // What goes out now carries the timer.
+        rt.update(|s, _| {
+            s.draft = rune::TextEdit::new("Hej");
+            s.send_draft();
+        });
+        let sent = rt.state.chats[ASTRID].last().expect("sent");
+        assert_eq!(sent.text, "Hej");
+        assert_eq!(sent.ephemeral.timer, TIMERS[2]);
+    }
+
+    #[test]
+    fn a_view_once_photo_opens_once_then_reads_opened_and_its_file_is_gone() {
+        use crate::ephemeral::{Ephemeral, Once};
+        use crate::model::Media;
+        let dir = std::env::temp_dir().join(format!("whatsapp-rune-once-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("a folder");
+        png(&dir.join("once.png"));
+        let mut state = linked();
+        state.media_dir = dir.clone();
+        state.select(ASTRID);
+        let now = state.clock.now;
+        state.apply(Update::Message {
+            chat: ASTRID.into(),
+            message: Message {
+                id: "once-1".into(),
+                kind: Kind::Photo,
+                text: "Kun til dig".into(),
+                ts: now,
+                status: Status::Delivered,
+                media: Some(Media {
+                    path: "/v/t62.7118-24/once.enc".into(),
+                    key: "a2V5".into(),
+                    mime: "image/png".into(),
+                    file: Some("once.png".into()),
+                    ..Media::default()
+                }),
+                ephemeral: Ephemeral {
+                    timer: 0,
+                    once: Some(Once::Waiting),
+                },
+                ..Message::default()
+            },
+        });
+        let mut rt = keyed(state);
+        let tree = rt.accessibility_json().to_string();
+        assert!(tree.contains("Open view once photo"));
+        assert!(
+            !tree.contains("Kun til dig"),
+            "the caption waits for the viewer"
+        );
+        assert!(
+            rt.find("msg-once-1/stack/bubble/picture").is_none(),
+            "no picture"
+        );
+        assert!(
+            rt.state.chats[ASTRID]
+                .last()
+                .map(Message::preview)
+                .as_deref()
+                == Some("Photo")
+        );
+
+        tap(&mut rt, "once");
+        assert!(rt.find("viewer-media").is_some(), "the viewer shows it");
+        assert!(rt.find("viewer-caption").is_some(), "with its caption");
+        assert!(!dir.join("once.png").exists(), "set aside while it shows");
+        let m = rt.state.chats[ASTRID].message("once-1").expect("kept");
+        assert_eq!(m.ephemeral.once, Some(Once::Opened));
+        assert!(m.media.is_none() && m.text.is_empty());
+
+        rt.key(escape());
+        settle(&mut rt);
+        assert!(rt.find("viewer-media").is_none(), "Escape closes it");
+        let left: Vec<_> = std::fs::read_dir(&dir).expect("the folder").collect();
+        assert!(left.is_empty(), "and the file is gone");
+        let tree = rt.accessibility_json().to_string();
+        assert!(tree.contains("View once message, opened"));
+        assert!(!tree.contains("Open view once photo"));
+
+        // It never opens again, here or after a relaunch.
+        tap(&mut rt, "once");
+        assert!(rt.state.ephemeral.viewer.is_none());
+        rt.update(|s, tx| s.open_media("once-1", tx));
+        assert!(rt.state.ephemeral.viewer.is_none());
+        let mut relaunched = State::new();
+        relaunched.restore(rt.state.snapshot());
+        let m = relaunched.chats[ASTRID].message("once-1").expect("kept");
+        assert_eq!(m.ephemeral.once, Some(Once::Opened));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_view_once_file_a_quit_left_showing_is_deleted_at_launch() {
+        let dir = std::env::temp_dir().join(format!("whatsapp-rune-left-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("a folder");
+        png(&dir.join("view-once-x1.png"));
+        png(&dir.join("kept.png"));
+        let mut relaunched = State::new();
+        relaunched.media_dir = dir.clone();
+        relaunched.restore(linked().snapshot());
+        assert!(!dir.join("view-once-x1.png").exists());
+        assert!(dir.join("kept.png").exists(), "other files stay");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_staged_photo_goes_as_view_once_and_leaves_the_caption_to_the_next_file() {
+        use crate::ephemeral::Once;
+        let dir = std::env::temp_dir().join(format!("whatsapp-rune-stage-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a folder");
+        let (photo, note) = (dir.join("Altan.png"), dir.join("Noter.txt"));
+        png(&photo);
+        std::fs::write(&note, b"hej").expect("a file");
+        let mut state = linked();
+        state.select(ASTRID);
+        state.stage(&[photo.clone(), note]);
+        state.draft = rune::TextEdit::new("Se her");
+        let mut rt = runtime(state);
+        let tree = rt.accessibility_json().to_string();
+        assert!(tree.contains("Send Altan.png as view once"));
+        assert!(
+            !tree.contains("Send Noter.txt as view once"),
+            "only photos and videos"
+        );
+
+        tap(&mut rt, "once-toggle");
+        assert!(rt.state.staged[0].view_once);
+        tap(&mut rt, "once-toggle");
+        assert!(!rt.state.staged[0].view_once, "it turns off again");
+        tap(&mut rt, "once-toggle");
+
+        let before = rt.state.chats[ASTRID].messages.len();
+        tap(&mut rt, "send");
+        let sent = &rt.state.chats[ASTRID].messages[before..];
+        assert_eq!(sent.len(), 2);
+        assert_eq!(
+            (sent[0].kind, sent[0].text.as_str(), sent[0].ephemeral.once),
+            (Kind::Photo, "", Some(Once::Waiting))
+        );
+        assert_eq!(
+            (sent[1].kind, sent[1].text.as_str(), sent[1].ephemeral.once),
+            (Kind::Document, "Se her", None)
+        );
+        // One this account sent shows as a chip that never opens, as on the phone.
+        assert!(!sent[0].can_open_once());
+        let tree = rt.accessibility_json().to_string();
+        assert!(tree.contains("View once photo"));
+        assert!(!tree.contains("Open view once photo"));
+        assert!(
+            !rt.state
+                .can_forward(&rt.state.chats[ASTRID].messages[before])
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

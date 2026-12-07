@@ -256,6 +256,15 @@ pub(super) async fn carry_out(
                     note("mute failed");
                 }
             }
+            Command::SetTimer {
+                chat,
+                secs,
+                was,
+                change,
+            } => {
+                let timer = (chat, secs, was, change);
+                super::ephemeral::set_timer(&client, &handle, &store, timer).await;
+            }
             Command::Presence { available } => {
                 shared.available.store(available, Ordering::Relaxed);
                 show_presence(&client, available).await;
@@ -276,6 +285,7 @@ pub(super) async fn carry_out(
             | Command::Typing { .. }
             | Command::Find { .. }
             | Command::Earlier { .. }
+            | Command::AskTimer { .. }
             | Command::Avatar { .. } => {}
         }
     }

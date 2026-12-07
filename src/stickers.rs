@@ -81,6 +81,7 @@ impl State {
             quote,
             ..Message::default()
         };
+        let message = self.timed(&chat, message);
         let id = message.id.clone();
         self.apply(Update::Message {
             chat: chat.clone(),

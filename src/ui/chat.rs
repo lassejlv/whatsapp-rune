@@ -50,14 +50,10 @@ pub fn header(s: &State, t: &Theme, buttons: f32) -> Toolbar {
             .color(t.text)
             .truncate(),
     );
-    if !line.is_empty() && line != name {
-        lines = lines.child(
-            text(line)
-                .key("chat-line")
-                .font(t.numeric(12.0, 400.0))
-                .color(t.text_3)
-                .truncate(),
-        );
+    // The line, with the timer before it while the chat's messages disappear.
+    let line = if line == name { String::new() } else { line };
+    if let Some(role) = super::ephemeral::role_line(t, chat, line) {
+        lines = lines.child(role);
     }
     // Pressing who this is opens their profile at the side, and closes it again.
     let open = s.profile.is_open() && s.profile_of.is_none();
@@ -315,7 +311,18 @@ fn info(s: &State, chat: &Chat, m: &Message, new_day: bool, t: &Theme) -> El {
                 .radius(8.0)
                 .fill(t.card)
                 .max_w(540.0)
-                .child(text(words).font(t.font(12.0, 400.0)).color(t.text_3)),
+                .min_w(0.0)
+                .shrink()
+                // A long line wraps in a narrow pane, centred.
+                .child(
+                    text(words)
+                        .font(t.font(12.0, 400.0).lh(17.0))
+                        .color(t.text_3)
+                        .wrap()
+                        .align(rune::Align::Center)
+                        .min_w(0.0)
+                        .shrink(),
+                ),
         )
 }
 
@@ -422,10 +429,12 @@ fn line(
 
 fn bubble(s: &State, chat: &Chat, m: &Message, starts: bool, ends: bool, t: &Theme) -> El {
     let mine = m.from_me;
+    // A view-once message shows a chip, never its picture or caption.
     let media = m
         .media
         .as_ref()
-        .filter(|x| !x.path.is_empty() || x.file.is_some());
+        .filter(|x| !x.path.is_empty() || x.file.is_some())
+        .filter(|_| !m.is_view_once());
     let pictured = media.filter(|_| m.kind.pictured());
     let sticker = pictured.is_some() && m.kind == Kind::Sticker;
     let (size, line_height) = s.settings.text_size.body();
@@ -491,8 +500,11 @@ fn bubble(s: &State, chat: &Chat, m: &Message, starts: bool, ends: bool, t: &The
     } else {
         t.text
     };
-    let caption = !m.text.is_empty();
+    let caption = !m.text.is_empty() && !m.is_view_once();
     match (m.kind, media) {
+        _ if m.is_view_once() => {
+            b = b.child(super::ephemeral::chip(s, m, t, meta(s, m, t, false)));
+        }
         (Kind::Photo | Kind::Video | Kind::Sticker, Some(media)) => {
             let over = (!caption && !sticker).then(|| meta(s, m, t, true));
             b = b.child(picture(s, chat, m, media, t, over));
@@ -931,11 +943,17 @@ fn menu(s: &mut State, id: &str, at: PointerPress, tx: &mut Tx) {
     };
     let known = !matches!(m.status, Status::Pending | Status::Failed);
     let (editable, unsendable) = (s.can_edit(m), s.can_unsend(m));
-    let file = m.media.as_ref().and_then(|x| s.file_of(x));
-    let fetchable = m
+    // A view-once message opens only in its viewer, and its caption stays there.
+    let once = m.is_view_once();
+    let file = m
         .media
         .as_ref()
-        .is_some_and(|x| x.file.is_none() && !x.path.is_empty());
+        .and_then(|x| s.file_of(x))
+        .filter(|_| !once);
+    let fetchable = !once
+        && m.media
+            .as_ref()
+            .is_some_and(|x| x.file.is_none() && !x.path.is_empty());
     let mut items = PopupMenu::new();
     if known {
         let mine = m.my_reaction();
@@ -961,7 +979,7 @@ fn menu(s: &mut State, id: &str, at: PointerPress, tx: &mut Tx) {
             items = items.submenu("Forward to", to);
         }
     }
-    if !m.text.is_empty() {
+    if !m.text.is_empty() && !once {
         items = items.item(PopupItem::new("copy", "Copy"));
     }
     // A sticker or GIF WhatsApp has a file for can be kept with the favourites.
@@ -1137,7 +1155,8 @@ fn staged(s: &State, t: &Theme) -> El {
                 .gap(6.0)
                 .radius(8.0)
                 .center_y()
-                .max_w(260.0)
+                // Room for the view-once switch on a photo or video.
+                .max_w(if file.can_go_once() { 340.0 } else { 260.0 })
                 .fill(t.text.alpha(0.06))
                 .child(icon(glyph, 14.0).color(t.text_2))
                 .child(
@@ -1153,6 +1172,7 @@ fn staged(s: &State, t: &Theme) -> El {
                         .font(t.numeric(12.0, 400.0))
                         .color(t.text_3),
                 )
+                .children(super::ephemeral::once_toggle(t, file))
                 .child(
                     quiet_button(
                         t,

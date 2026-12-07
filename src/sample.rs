@@ -1,5 +1,6 @@
 //! Sample conversations for headless scenes and tests. The running app never loads them.
 
+use crate::ephemeral::{Change, Once, TIMERS, Viewer};
 use crate::model::{
     Finding, Kind, Link, ME, Media, Menu, Message, Quote, Staged, State, Status, Update,
 };
@@ -82,6 +83,7 @@ pub const SCENES: &[Scene] = &[
                 w: 0,
                 h: 0,
                 temporary: false,
+                view_once: false,
             });
         }
         s.draft = rune::TextEdit::new("Her er tegningen og budgettet");
@@ -232,6 +234,51 @@ pub const SCENES: &[Scene] = &[
         s.send_pick(Kind::Sticker, &sun);
         ready(s);
     }),
+    ("disappearing", |s| {
+        open(s, MADS);
+        disappearing(s);
+    }),
+    ("disappearing-profile", |s| {
+        open(s, MADS);
+        disappearing(s);
+        s.toggle_profile();
+    }),
+    ("disappearing-group", |s| {
+        open(s, GROUP);
+        s.group_answered(GROUP, TIMERS[1], false);
+        s.toggle_profile();
+    }),
+    ("view-once", |s| {
+        open(s, ASTRID);
+        view_once(s);
+    }),
+    ("view-once-open", |s| {
+        open(s, ASTRID);
+        view_once(s);
+        let m = s.chats[ASTRID]
+            .message("v3")
+            .cloned()
+            .expect("a view-once photo");
+        s.ephemeral.viewer = Some(Viewer::scene(ASTRID, &m, plan()));
+    }),
+    ("view-once-attach", |s| {
+        open(s, ASTRID);
+        for (name, size, kind, view_once) in [
+            ("Nøglerne.jpg", 2_140_000, Kind::Photo, true),
+            ("Lejekontrakt.pdf", 312_000, Kind::Document, false),
+        ] {
+            s.staged.push(Staged {
+                path: format!("/sample/{name}").into(),
+                name: name.into(),
+                size,
+                kind,
+                w: 0,
+                h: 0,
+                temporary: false,
+                view_once,
+            });
+        }
+    }),
     ("call-ringing", |s| {
         open(s, GROUP);
         s.call_ringing("sample-call", ASTRID, None, false);
@@ -366,6 +413,81 @@ fn ready(s: &mut State) {
         }
     }
     s.pictures.wait();
+}
+
+/// Mads turned on disappearing messages earlier today; what came after carries the timer.
+fn disappearing(s: &mut State) {
+    let week = TIMERS[2];
+    let timed = |mut m: Message| {
+        m.ephemeral.timer = week;
+        m
+    };
+    s.apply_all([
+        Update::Timer {
+            chat: MADS.into(),
+            secs: week,
+            change: Some(Change {
+                id: "t1".into(),
+                from_me: false,
+                sender: None,
+                ts: NOW - 3 * HOUR,
+            }),
+        },
+        Update::History {
+            chat: MADS.into(),
+            messages: vec![
+                timed(msg("k3", false, "Jeg har slået forsvindende beskeder til, så rapporten ikke ligger her for evigt", NOW - 3 * HOUR + MIN)),
+                timed(msg("k4", true, "God idé. Jeg sender mine kommentarer i aften", NOW - 2 * HOUR)),
+                timed(msg("k5", false, "Perfekt, tak", NOW - 95 * MIN)),
+            ],
+            earlier: false,
+        },
+    ]);
+}
+
+/// View-once messages with Astrid: a video opened here, a photo sent from here, a photo not
+/// opened yet, and one only her phone can open.
+fn view_once(s: &mut State) {
+    let once = |state: Once, mut m: Message| {
+        m.ephemeral.once = Some(state);
+        m
+    };
+    let photo = || Media {
+        w: 960,
+        h: 720,
+        ..stored("image/jpeg", 284_000)
+    };
+    s.apply(Update::History {
+        chat: ASTRID.into(),
+        messages: vec![
+            once(
+                Once::Opened,
+                kind(Kind::Video, msg("v1", false, "", NOW - 30 * MIN)),
+            ),
+            once(
+                Once::Waiting,
+                media(
+                    photo(),
+                    kind(Kind::Photo, msg("v2", true, "", NOW - 25 * MIN)),
+                ),
+            ),
+            once(
+                Once::Waiting,
+                media(
+                    photo(),
+                    kind(
+                        Kind::Photo,
+                        msg("v3", false, "Den nye altan", NOW - 12 * MIN),
+                    ),
+                ),
+            ),
+            once(
+                Once::Phone,
+                kind(Kind::Other, msg("v4", false, "", NOW - 6 * MIN)),
+            ),
+        ],
+        earlier: false,
+    });
 }
 
 pub const ASTRID: &str = "4520112233@s.whatsapp.net";
