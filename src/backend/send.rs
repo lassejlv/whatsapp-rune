@@ -139,6 +139,10 @@ pub(super) async fn deliver(
             let (wire, media) = attach(client, shared, chat, message, media, context).await?;
             (wire, Some(media))
         }
+        (Kind::Text, None, Some(Detail::Link(preview))) => (
+            super::links::text_message(&message.text, preview, context),
+            None,
+        ),
         _ => (text_message(&message.text, context), None),
     };
     // Kept for one more try, should the person's security code have changed.

@@ -13,6 +13,8 @@
 mod backend;
 mod calls;
 mod files;
+mod format;
+mod links;
 mod model;
 mod pictures;
 mod profile;
@@ -76,7 +78,8 @@ fn setup(s: &mut State, waker: rune::Waker) {
 fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     let sound = s.tick_sound(tx);
     let devices = s.take_audio_devices();
-    s.tick_call(now, tx) || sound || devices
+    let previews = s.take_link_previews();
+    s.tick_call(now, tx) || sound || devices || previews
 }
 
 fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
@@ -2297,5 +2300,170 @@ mod tests {
             rt.system_materials().is_empty(),
             "reduced transparency falls back to solid fill"
         );
+    }
+
+    /// The texts drawn, as the window shows them.
+    fn shown_texts(rt: &Runtime<State>) -> Vec<String> {
+        rt.elements().into_iter().filter_map(|e| e.text).collect()
+    }
+
+    #[test]
+    fn formatted_words_draw_without_their_markers() {
+        let mut state = linked();
+        state.select(ASTRID);
+        let now = state.clock.now;
+        state.apply(Update::Message {
+            chat: ASTRID.into(),
+            message: incoming(
+                "x1",
+                "*Fed* og _skrå_ ~væk~ `kode`\n- Rugbrød\n- Æbler\n```\nPort: 4512#\n```",
+                now,
+            ),
+        });
+        let rt = runtime(state);
+        let texts = shown_texts(&rt);
+        for words in [
+            "Fed og skrå væk kode",
+            "Rugbrød",
+            "Æbler",
+            "•",
+            "Port: 4512#",
+        ] {
+            assert!(texts.iter().any(|t| t == words), "{words:?} in {texts:?}");
+        }
+        assert!(
+            !texts
+                .iter()
+                .any(|t| t.contains("*Fed*") || t.contains("```"))
+        );
+        // The chat list shows the words without markers too.
+        assert_eq!(
+            rt.state.chats[ASTRID]
+                .last()
+                .map(Message::preview)
+                .as_deref(),
+            Some("Fed og skrå væk kode • Rugbrød • Æbler Port: 4512#")
+        );
+    }
+
+    #[test]
+    fn notifications_show_words_without_markers() {
+        let mut state = linked();
+        state.select(GROUP);
+        state.set_focused(false);
+        let now = state.clock.now;
+        state.apply(Update::Message {
+            chat: ASTRID.into(),
+            message: incoming("n1", "Kommer du *i morgen*? _Sig til_", now),
+        });
+        let said: Vec<&str> = state.announced.iter().map(|n| n.body.as_str()).collect();
+        assert_eq!(said, ["Kommer du i morgen? Sig til"]);
+    }
+
+    #[test]
+    fn pressing_a_link_opens_it_in_the_browser_and_nothing_is_fetched() {
+        let mut state = linked();
+        state.select(ASTRID);
+        let now = state.clock.now;
+        state.apply(Update::Message {
+            chat: ASTRID.into(),
+            message: incoming("x1", "Billetterne ligger på tivoli.dk/billetter.", now),
+        });
+        let mut rt = runtime(state);
+        tap(&mut rt, "web:https://tivoli.dk/billetter");
+        assert_eq!(rt.take_url_requests(), ["https://tivoli.dk/billetter"]);
+        // A link someone else sent is never fetched: only the draft's link has a preview.
+        assert!(rt.state.link_preview.link.is_none());
+    }
+
+    #[test]
+    fn a_link_preview_that_arrives_draws_a_card_that_opens_the_page() {
+        use crate::links::Preview;
+        use crate::model::Detail;
+        let mut state = linked();
+        state.select(ASTRID);
+        let now = state.clock.now;
+        let mut shared = incoming("x1", "Se dr.dk/fyr i dag", now);
+        shared.detail = Some(Box::new(Detail::Link(Preview {
+            matched: "dr.dk/fyr".into(),
+            url: "https://dr.dk/fyr".into(),
+            title: "Fyret flytter".into(),
+            ..Preview::default()
+        })));
+        state.apply(Update::Message {
+            chat: ASTRID.into(),
+            message: shared,
+        });
+        let mut rt = runtime(state);
+        assert!(shown_texts(&rt).iter().any(|t| t == "Fyret flytter"));
+        tap(&mut rt, "link-card");
+        assert_eq!(rt.take_url_requests(), ["https://dr.dk/fyr"]);
+        // An edit that takes the link out takes the card with it.
+        rt.update(|s, _| {
+            s.apply(Update::Edited {
+                chat: ASTRID.into(),
+                id: "x1".into(),
+                text: "Glem det".into(),
+                from_me: Some(false),
+                sender: None,
+            })
+        });
+        settle(&mut rt);
+        assert!(rt.find("link-card").is_none());
+    }
+
+    #[test]
+    fn the_drafts_link_preview_goes_with_the_message_unless_taken_away() {
+        use crate::links::{Preview, Shown};
+        use crate::model::Detail;
+        let url = "https://eksempel.dk/fyr";
+        let mut state = linked();
+        state.select(ASTRID);
+        state.draft = rune::TextEdit::new(format!("Se {url}"));
+        state.draft_links();
+        assert!(matches!(state.link_preview.link, Some((_, Shown::Loading))));
+        let mut rt = runtime(state);
+        assert!(shown_texts(&rt).iter().any(|t| t == "Fetching preview"));
+        rt.update(move |s, _| {
+            s.preview_fetched(
+                url.into(),
+                Some(Preview {
+                    url: url.into(),
+                    title: "Fyret".into(),
+                    ..Preview::default()
+                }),
+            )
+        });
+        settle(&mut rt);
+        assert!(shown_texts(&rt).iter().any(|t| t == "Fyret"));
+        tap(&mut rt, "send");
+        let sent = rt.state.chats[ASTRID].last().expect("sent");
+        match sent.detail.as_deref() {
+            Some(Detail::Link(p)) => {
+                assert_eq!((p.matched.as_str(), p.title.as_str()), (url, "Fyret"))
+            }
+            other => panic!("a preview, not {other:?}"),
+        }
+        assert!(
+            rt.find("link-preview").is_none(),
+            "the strip goes with the draft"
+        );
+        assert!(rt.find("link-card").is_some(), "the sent message shows it");
+
+        // The same link again shows its preview at once, and taken away it isn't sent.
+        rt.update(move |s, _| {
+            s.draft = rune::TextEdit::new(format!("Igen: {url}"));
+            s.draft_links();
+        });
+        settle(&mut rt);
+        assert!(rt.find("link-preview").is_some());
+        tap(&mut rt, "link-preview-remove");
+        assert!(rt.find("link-preview").is_none());
+        rt.state.draft_links();
+        assert!(rt.state.link_preview.link.is_none(), "it stays away");
+        tap(&mut rt, "send");
+        let sent = rt.state.chats[ASTRID].last().expect("sent");
+        assert_eq!(sent.text, format!("Igen: {url}"));
+        assert!(sent.detail.is_none());
     }
 }

@@ -2,7 +2,9 @@
 
 mod call;
 mod chat;
+mod format;
 mod link;
+mod links;
 mod parts;
 mod picker;
 mod profile;

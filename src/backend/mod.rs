@@ -8,6 +8,7 @@ mod calls;
 mod connection;
 mod history;
 mod incoming;
+pub(crate) mod links;
 mod media;
 mod people;
 mod presence;

@@ -485,6 +485,9 @@ fn bubble(s: &State, chat: &Chat, m: &Message, starts: bool, ends: bool, t: &The
     if let Some(quote) = &m.quote {
         b = b.child(quoted(s, chat, quote, t));
     }
+    if let Some(card) = super::links::card(s, &chat.id, m, t) {
+        b = b.child(card);
+    }
 
     let ink = if m.kind == Kind::Deleted {
         t.text_3
@@ -538,15 +541,13 @@ fn bubble(s: &State, chat: &Chat, m: &Message, starts: bool, ends: bool, t: &The
         }
     }
     if caption {
+        let look = super::format::Look {
+            size,
+            line_height,
+            ink,
+        };
         b = b.child(inset(
-            text(m.text.clone())
-                .key("text")
-                .font(t.font(size, 400.0).lh(line_height))
-                .color(ink)
-                .wrap()
-                .selectable(true)
-                .selection_color(t.k.selection())
-                .trailing_on_last_line(10.0, meta(s, m, t, false)),
+            super::format::words(t, &m.text, &[], look, meta(s, m, t, false)).key("text"),
         ));
         if pictured.is_some() {
             b = b.pb(6.0);
@@ -1282,6 +1283,20 @@ fn composer(s: &State, chat: &Chat, t: &Theme) -> El {
         card = card.child(editing(m, t));
     } else if let Some(m) = s.replying.as_ref().and_then(|id| chat.message(id)) {
         card = card.child(replying(s, chat, m, t));
+    }
+    if let Some(preview) = super::links::composing(s, t) {
+        card = card.child(
+            preview.child(
+                quiet_button(
+                    t,
+                    "link-preview-remove",
+                    "Remove link preview",
+                    &parts::X,
+                    26.0,
+                )
+                .on_press(|s: &mut State| s.dismiss_link_preview()),
+            ),
+        );
     }
     if !s.staged.is_empty() && !editing_now {
         card = card.child(staged(s, t).pb(4.0));

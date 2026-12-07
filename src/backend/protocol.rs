@@ -145,7 +145,13 @@ pub(super) fn content(message: &wa::Message) -> Option<Content> {
         })
     };
     if let Some(text) = m.text_content() {
-        return new(Kind::Text, text.to_owned());
+        // A link's preview comes as the sender's phone made it; nothing is fetched here.
+        return Some(Content::New {
+            kind: Kind::Text,
+            text: text.to_owned(),
+            media: None,
+            detail: super::links::preview_of(m).map(|p| Box::new(Detail::Link(p))),
+        });
     }
     if let Some(image) = m.image_message.as_option() {
         let media = Media {
