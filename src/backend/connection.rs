@@ -253,7 +253,8 @@ async fn connect(
                 let clock = Clock::system();
                 let moved = clock.now / 60 != s.clock.now / 60;
                 s.clock = clock;
-                moved
+                // Messages whose time is up leave as the clock passes it.
+                s.expire() || moved
             }),
         }
     };

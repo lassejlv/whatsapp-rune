@@ -2,6 +2,7 @@
 
 mod call;
 mod chat;
+mod ephemeral;
 mod format;
 mod link;
 mod links;
@@ -46,6 +47,8 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
 fn shell(s: &State, cx: &mut Cx<State>, t: &Rc<Theme>, layer: &mut Vec<El>) -> El {
     let k = &t.k;
     mentions::suggestions(s, t, layer);
+    let (leading, trailing) = (cx.titlebar_inset(), cx.chrome_insets().trailing);
+    ephemeral::viewer(s, t, leading, trailing, layer);
     let view = SplitView::new(chat::conversation(s, t))
         .sidebar(
             &s.sidebar,
