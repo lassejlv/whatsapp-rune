@@ -5,9 +5,9 @@ use whatsapp_rust::prelude::*;
 use whatsapp_rust::wacore_binary::JidExt;
 use whatsapp_rust::waproto::whatsapp as wa;
 
-use crate::model::{Kind, ME, Message, Quote, Status, Update};
+use crate::model::{Kind, ME, Message, Quote, Status, Update, user_part};
 
-use super::protocol::{Content, content, forwarded, is_chat};
+use super::protocol::{Content, content, forwarded, is_chat, mentioned};
 use super::session::Session;
 
 impl Session {
@@ -63,11 +63,12 @@ impl Session {
         out.push(match content {
             Content::New {
                 kind,
-                text,
+                mut text,
                 media,
                 detail,
             } => {
                 self.want(chat.clone(), false);
+                let mentions = self.mentions(message, &mut text).await;
                 Update::Message {
                     chat,
                     message: Message {
@@ -89,18 +90,22 @@ impl Session {
                         edited: false,
                         forwarded: forwarded(message),
                         detail,
+                        mentions,
                     },
                 }
             }
             // Who sent the edit or the revoke, said the way a message's author is, so the
             // model can refuse one from anyone but the author.
-            Content::Edit { id, text } => Update::Edited {
-                chat,
-                id,
-                text,
-                from_me: Some(from_me),
-                sender: sender.filter(|_| group),
-            },
+            Content::Edit { id, mut text } => {
+                self.mentions(message, &mut text).await;
+                Update::Edited {
+                    chat,
+                    id,
+                    text,
+                    from_me: Some(from_me),
+                    sender: sender.filter(|_| group),
+                }
+            }
             Content::Revoke { id } => Update::Deleted {
                 chat,
                 id,
@@ -114,6 +119,34 @@ impl Session {
                 emoji,
             },
         });
+    }
+
+    /// Whom a message mentions, as the app names people, with its text written to match: a
+    /// hidden address becomes its phone number's where that is known, and this account's
+    /// own (in a group that goes by hidden addresses) the address it has here.
+    pub(super) async fn mentions(
+        &mut self,
+        message: &wa::Message,
+        text: &mut String,
+    ) -> Vec<String> {
+        let me = self
+            .client
+            .pn()
+            .or_else(|| self.client.lid())
+            .map(|jid| jid.to_non_ad_string());
+        let mut mentions: Vec<String> = Vec::new();
+        for jid in mentioned(message) {
+            let id = match &me {
+                Some(me) if self.is_me(&jid) => me.clone(),
+                _ if jid.is_lid() => self.person(&jid, None).await,
+                _ => jid.to_non_ad_string(),
+            };
+            *text = crate::mentions::respell(text, jid.user.as_str(), user_part(&id));
+            if !mentions.contains(&id) {
+                mentions.push(id);
+            }
+        }
+        mentions
     }
 
     fn is_me(&self, jid: &Jid) -> bool {

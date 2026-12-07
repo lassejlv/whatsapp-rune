@@ -37,6 +37,9 @@ use crate::time::Clock;
 use connection::run;
 
 /// What the UI asks of the connection.
+// A send carries its message, and one waits in the queue only until it goes: boxing it would
+// cost an allocation each for nothing.
+#[allow(clippy::large_enum_variant)]
 pub enum Command {
     /// Send this pending message; its id is the local one until WhatsApp gives it another.
     /// `again` when it failed before and is already in the log.
@@ -53,11 +56,12 @@ pub enum Command {
         sender: Option<String>,
         emoji: String,
     },
-    /// Change the text of a message this account sent.
+    /// Change the text of a message this account sent, and whom the new text mentions.
     Edit {
         chat: String,
         id: String,
         text: String,
+        mentions: Vec<String>,
     },
     /// Delete a message this account sent, for everyone.
     Revoke {

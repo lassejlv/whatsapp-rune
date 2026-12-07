@@ -85,7 +85,7 @@ impl Session {
                     Some(id),
                     Some(Content::New {
                         kind,
-                        text,
+                        mut text,
                         media,
                         detail,
                     }),
@@ -93,6 +93,7 @@ impl Session {
                 else {
                     continue;
                 };
+                let mentions = self.mentions(message, &mut text).await;
                 let from_me = key.from_me.unwrap_or(false);
                 let mut sender = None;
                 if group
@@ -141,6 +142,7 @@ impl Session {
                     edited: false,
                     forwarded: forwarded(message),
                     detail,
+                    mentions,
                 });
             }
 

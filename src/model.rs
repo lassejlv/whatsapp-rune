@@ -202,6 +202,10 @@ pub struct Message {
     /// What a location, contact or poll holds beyond its one line of text.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<Box<Detail>>,
+    /// The people the text mentions, by address: the text has each as "@" and the address's
+    /// user part (see [`crate::mentions`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mentions: Vec<String>,
 }
 
 /// The parts of a location, a contact card or a poll that its text doesn't carry. The text
@@ -323,6 +327,7 @@ impl Message {
             edited: false,
             forwarded: false,
             detail: Some(Box::new(Detail::SecurityCode)),
+            mentions: Vec::new(),
         }
     }
 
@@ -341,6 +346,9 @@ impl Quote {
 }
 
 /// A change to the chats. Everything here is logged and replayed at launch.
+// Most updates carry a message, and one is folded in as soon as it lands: boxing the message
+// would cost an allocation each for nothing.
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Update {
     /// The linked account.
@@ -787,6 +795,8 @@ pub struct State {
     pub recording: Option<crate::voice::Recording>,
     /// The sticker and GIF picker above the composer, when it is open.
     pub picker: Option<Picker>,
+    /// The list of people to mention above the composer, when "@" is typed in a group.
+    pub mentioning: crate::mentions::Suggesting,
     /// GIFs playing in the open chat, by message id, the latest started last. A few at most.
     pub gifs: Vec<(String, rune::Player)>,
     /// Favourites whose file is on its way here, by identity.
@@ -870,6 +880,7 @@ impl State {
             favorites: Vec::new(),
             recording: None,
             picker: None,
+            mentioning: Default::default(),
             gifs: Vec::new(),
             fetching_favorites: HashSet::new(),
             settings: Settings::default(),
@@ -1030,6 +1041,9 @@ impl State {
         for (who, _) in &mut message.reactions {
             *who = self.canon(std::mem::take(who));
         }
+        for id in message.mentions.clone() {
+            crate::mentions::rename(&mut message, &id, &self.canon(id.clone()));
+        }
         message
     }
 
@@ -1071,7 +1085,8 @@ impl State {
                     && !self.focused
                     && message.ts >= now - RECENT
                     && self.settings.notifications)
-                    .then(|| (message.sender.clone(), message.preview()));
+                    .then(|| (message.sender.clone(), self.preview_of(&message)));
+                let mentioned = self.mentions_me(&message);
                 let unarchiving = self.unarchiving;
                 let c = self.chat(&chat);
                 if c.insert(message) && incoming {
@@ -1090,7 +1105,9 @@ impl State {
                     } else {
                         c.unread += 1;
                     }
-                    if let Some((sender, words)) = note.filter(|_| loud) {
+                    // A mention of this account is told about in a muted chat too.
+                    let told = crate::mentions::notifies(!loud, mentioned);
+                    if let Some((sender, words)) = note.filter(|_| told) {
                         self.note(&chat, sender, words);
                     }
                 }
@@ -1463,6 +1480,7 @@ impl State {
                         changed = true;
                     }
                 }
+                changed |= crate::mentions::rename(message, &from, &to);
             }
             if changed {
                 chat.revision += 1;
@@ -1860,7 +1878,7 @@ impl State {
             self.save_edit();
             return;
         }
-        let text = self.draft.text.trim().to_owned();
+        let (text, mentions) = self.draft_to_send();
         if text.is_empty() && self.staged.is_empty() {
             return;
         }
@@ -1913,6 +1931,10 @@ impl State {
                 quote: quote.take(),
                 ..Message::default()
             });
+        }
+        // The mentions go with whichever message carries the text.
+        if let Some(m) = outgoing.iter_mut().find(|m| !m.text.is_empty()) {
+            m.mentions = mentions;
         }
         self.draft.clear();
         for message in outgoing {
@@ -2068,7 +2090,8 @@ impl State {
             }),
             (_, None) => return,
         };
-        let (kind, text, detail) = (m.kind, m.text.clone(), m.detail.clone());
+        // Passed on, a mention is the name it read as: WhatsApp drops the mentions.
+        let (kind, text, detail) = (m.kind, self.named(m).0, m.detail.clone());
         let ts = self
             .clock
             .now
@@ -2105,11 +2128,11 @@ impl State {
         if !self.can_edit(m) {
             return;
         }
-        let text = m.text.clone();
+        let draft = self.draft_of(m);
         self.cancel_edit();
         self.replying = None;
         let saved = self.draft.text.clone();
-        self.draft = TextEdit::new(text);
+        self.draft = draft;
         self.draft.focused = true;
         self.editing = Some(Editing {
             id: id.to_owned(),
@@ -2130,7 +2153,7 @@ impl State {
         let Some(editing) = self.editing.as_ref() else {
             return;
         };
-        let text = self.draft.text.trim().to_owned();
+        let (text, mentions) = self.draft_to_send();
         let id = editing.id.clone();
         let chat = self.selected.clone();
         let changed = chat
@@ -2149,7 +2172,12 @@ impl State {
             from_me: Some(true),
             sender: None,
         });
-        self.send(Command::Edit { chat, id, text });
+        self.send(Command::Edit {
+            chat,
+            id,
+            text,
+            mentions,
+        });
     }
 
     /// Deletes a message this account sent, for everyone in the open chat.
@@ -2381,7 +2409,11 @@ impl State {
             let senders = chat.messages.iter().flat_map(|m| {
                 let quoted = m.quote.as_ref().and_then(|q| q.sender.as_ref());
                 let reacted = m.reactions.iter().map(|(who, _)| who);
-                m.sender.iter().chain(quoted).chain(reacted)
+                m.sender
+                    .iter()
+                    .chain(quoted)
+                    .chain(reacted)
+                    .chain(&m.mentions)
             });
             for id in std::iter::once(&chat.id).chain(senders) {
                 if is_hidden(id) && !hidden.contains(id) {
