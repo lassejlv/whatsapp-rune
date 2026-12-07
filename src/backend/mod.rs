@@ -11,10 +11,13 @@ mod incoming;
 pub(crate) mod links;
 mod media;
 mod people;
+mod polls;
 mod presence;
 mod protocol;
+pub mod record;
 mod send;
 mod session;
+mod status;
 pub mod video;
 mod worker;
 
@@ -37,6 +40,9 @@ use crate::time::Clock;
 use connection::run;
 
 /// What the UI asks of the connection.
+// A send carries its message, and one waits in the queue only until it goes: boxing it would
+// cost an allocation each for nothing.
+#[allow(clippy::large_enum_variant)]
 pub enum Command {
     /// Send this pending message; its id is the local one until WhatsApp gives it another.
     /// `again` when it failed before and is already in the log.
@@ -53,11 +59,12 @@ pub enum Command {
         sender: Option<String>,
         emoji: String,
     },
-    /// Change the text of a message this account sent.
+    /// Change the text of a message this account sent, and whom the new text mentions.
     Edit {
         chat: String,
         id: String,
         text: String,
+        mentions: Vec<String>,
     },
     /// Delete a message this account sent, for everyone.
     Revoke {
@@ -150,7 +157,23 @@ pub enum Command {
     Presence {
         available: bool,
     },
+    /// Fetch a status update's file, or say one was viewed (see [`crate::status::Ask`]).
+    Story(crate::status::Ask),
     Logout,
+    /// Answer a poll with these options, by place and by name (none takes the answer back),
+    /// at this Unix millisecond. The window already shows it.
+    Vote {
+        chat: String,
+        id: String,
+        key: crate::polls::PollKey,
+        picked: Vec<u32>,
+        names: Vec<String>,
+        at: i64,
+    },
+    /// Open votes that arrived sealed, each with what its poll seals votes with.
+    OpenVotes {
+        votes: Vec<crate::polls::Opening>,
+    },
 }
 
 #[derive(Clone)]

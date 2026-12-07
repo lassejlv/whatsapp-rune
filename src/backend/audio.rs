@@ -177,6 +177,34 @@ pub fn open(choice: &Choice) -> Result<(Mic, Speaker, CallAudio), String> {
     ))
 }
 
+/// Opens the chosen microphone alone, for a voice message: the same 60 ms frames of 16 kHz mono
+/// a call takes, never ducked. Call this on the thread that keeps the stream: on some systems a
+/// stream can't move between threads. Dropping the stream closes the microphone.
+pub(super) fn microphone(
+    id: Option<&str>,
+    frames: Sender<Vec<i16>>,
+) -> Result<cpal::Stream, String> {
+    let host = cpal::default_host();
+    let input = chosen(&host, id, true).ok_or("no microphone was found")?;
+    let config = input
+        .default_input_config()
+        .map_err(|e| format!("the microphone won't open: {e}"))?;
+    // Nobody speaks on the other side, so nothing is ducked.
+    let quiet = Arc::new(Far::default());
+    let start = Instant::now();
+    let stream = match config.sample_format() {
+        SampleFormat::F32 => input_stream::<f32>(&input, &config, frames, quiet, start),
+        SampleFormat::I16 => input_stream::<i16>(&input, &config, frames, quiet, start),
+        SampleFormat::I32 => input_stream::<i32>(&input, &config, frames, quiet, start),
+        SampleFormat::U16 => input_stream::<u16>(&input, &config, frames, quiet, start),
+        other => Err(format!("the microphone's format ({other}) isn't supported")),
+    }?;
+    stream
+        .play()
+        .map_err(|e| format!("the microphone won't start: {e}"))?;
+    Ok(stream)
+}
+
 fn streams(
     choice: &Choice,
     mic: Sender<Vec<i16>>,

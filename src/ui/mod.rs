@@ -5,11 +5,15 @@ mod chat;
 mod format;
 mod link;
 mod links;
+mod mentions;
 mod parts;
 mod picker;
+mod poll;
 mod profile;
+mod record;
 mod settings;
 mod sidebar;
+mod status;
 pub mod theme;
 
 use std::rc::Rc;
@@ -28,6 +32,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let mut layer = Vec::new();
     let body = match s.link {
         Link::Linked if s.settings_open => settings::page(s, &t, cx),
+        Link::Linked if s.stories.open => status::page(s, &t, cx),
         Link::Linked => shell(s, cx, &t, &mut layer),
         _ => link::screen(s, cx, &t),
     };
@@ -40,6 +45,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
 
 fn shell(s: &State, cx: &mut Cx<State>, t: &Rc<Theme>, layer: &mut Vec<El>) -> El {
     let k = &t.k;
+    mentions::suggestions(s, t, layer);
     let view = SplitView::new(chat::conversation(s, t))
         .sidebar(
             &s.sidebar,

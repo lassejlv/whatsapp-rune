@@ -15,16 +15,20 @@ mod calls;
 mod files;
 mod format;
 mod links;
+mod mentions;
 mod model;
 mod pictures;
+mod polls;
 mod profile;
 mod qr;
 mod sample;
 mod settings;
+mod status;
 mod stickers;
 mod store;
 mod time;
 mod ui;
+mod voice;
 
 use std::sync::LazyLock;
 
@@ -41,6 +45,9 @@ static NEW_CHAT: LazyLock<Chord> = LazyLock::new(|| Chord::parse("mod+n").expect
 /// ⌘, on a Mac and Ctrl+, elsewhere: Settings, opened or closed.
 pub static SETTINGS: LazyLock<Chord> =
     LazyLock::new(|| Chord::parse("mod+comma").expect("a valid chord"));
+/// ⌘U on a Mac and Ctrl+U elsewhere: the Status page ("updates"), opened or closed.
+pub static STATUS: LazyLock<Chord> =
+    LazyLock::new(|| Chord::parse("mod+u").expect("a valid chord"));
 /// The open chat's profile at the side.
 static PROFILE: LazyLock<Chord> = LazyLock::new(|| Chord::parse("mod+i").expect("a valid chord"));
 /// What sends a message when Return starts a new line (see Settings).
@@ -78,8 +85,10 @@ fn setup(s: &mut State, waker: rune::Waker) {
 fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     let sound = s.tick_sound(tx);
     let devices = s.take_audio_devices();
+    let recording = s.tick_recording(tx);
+    let status = s.tick_status(now, tx);
     let previews = s.take_link_previews();
-    s.tick_call(now, tx) || sound || devices || previews
+    s.tick_call(now, tx) || sound || devices || recording || status || previews
 }
 
 fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
@@ -96,6 +105,15 @@ fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         }
         return false;
     }
+    if STATUS.matches_tx(ev, tx) {
+        if matches!(s.link, model::Link::Linked) {
+            s.toggle_status();
+        }
+        return true;
+    }
+    if s.stories.open {
+        return s.status_key(ev);
+    }
     if PROFILE.matches_tx(ev, tx) {
         s.toggle_profile();
         return true;
@@ -111,6 +129,14 @@ fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
     if ev.key == Key::Escape && s.searching {
         s.close_search();
+        return true;
+    }
+    if ev.key == Key::Escape && s.recording.is_some() {
+        s.cancel_recording();
+        return true;
+    }
+    if ev.key == Key::Escape && s.polls.form.is_some() {
+        s.close_poll_form();
         return true;
     }
     if ev.key == Key::Escape && s.picker.is_some() {
@@ -850,6 +876,8 @@ mod tests {
         let poll = Detail::Poll {
             options: vec!["Lørdag".into(), "Søndag".into()],
             choose: 1,
+            votes: Vec::new(),
+            key: None,
         };
         let sticker = Media {
             path: "/v/sticker".into(),
@@ -944,6 +972,8 @@ mod tests {
         state.select(ASTRID);
         let mut rt = runtime(state);
         tap(&mut rt, "attach");
+        rt.resolve_popup(Some("files")).expect("the attach menu");
+        settle(&mut rt);
         assert!(rt.file_dialog().is_some(), "attach asks for files");
         rt.resolve_file_dialog_files(Some(vec![photo.clone(), note.clone()]))
             .expect("the dialog answers");
@@ -1613,7 +1643,7 @@ mod tests {
             "2 unread",
             "Search",
             "Message Astrid Holm",
-            "Send",
+            "Record voice message",
             "You: Skal jeg tage noget med i morgen?",
             "Delivered",
             "Attach files",
@@ -1914,6 +1944,25 @@ mod tests {
         assert!(rt.state.settings_open, "and the account menu opens them");
         tap(&mut rt, "settings-back");
         assert!(!rt.state.settings_open);
+    }
+
+    #[test]
+    fn the_status_button_and_shortcut_open_status_and_escape_closes_it() {
+        assert_eq!(STATUS.label_on(rune::KeyPlatform::Mac), "⌘U");
+        let mut rt = keyed(crate::sample::with_stories(linked()));
+        tap(&mut rt, "status-open");
+        assert!(rt.state.stories.open);
+        assert!(rt.find("status-column").is_some(), "the page is drawn");
+        assert!(rt.find("sidebar").is_none(), "over the chats");
+        rt.key(escape());
+        settle(&mut rt);
+        assert!(!rt.state.stories.open);
+        rt.key(command('u'));
+        settle(&mut rt);
+        assert!(rt.state.stories.open, "the shortcut opens it");
+        rt.key(command('u'));
+        settle(&mut rt);
+        assert!(!rt.state.stories.open, "and closes it");
     }
 
     #[test]
@@ -2344,6 +2393,31 @@ mod tests {
                 .as_deref(),
             Some("Fed og skrå væk kode • Rugbrød • Æbler Port: 4512#")
         );
+    }
+
+    #[test]
+    fn a_mention_inside_bold_reads_as_a_name_and_opens_its_profile() {
+        use crate::sample::{MADS, SOREN};
+        let mut state = linked();
+        state.select(GROUP);
+        let now = state.clock.now;
+        let mut said = incoming("mb1", "*Tak @4526778899* for _i går_", now);
+        said.sender = Some(SOREN.into());
+        said.mentions = vec![MADS.into()];
+        state.apply(Update::Message {
+            chat: GROUP.into(),
+            message: said,
+        });
+        let mut rt = runtime(state);
+        let texts = shown_texts(&rt);
+        assert!(
+            texts.iter().any(|t| t == "Tak @Mads Kjær for i går"),
+            "{texts:?}"
+        );
+        let last = rt.state.chats[GROUP].last().expect("a message");
+        assert_eq!(rt.state.preview_of(last), "Tak @Mads Kjær for i går");
+        tap(&mut rt, MADS);
+        assert_eq!(rt.state.profile_of.as_deref(), Some(MADS));
     }
 
     #[test]

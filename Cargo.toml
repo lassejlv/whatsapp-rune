@@ -29,6 +29,9 @@ base64 = "0.22"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 ureq = "3"
 cpal = "0.18.2"
+# Voice messages: the libopus bindings whatsapp-rust's `voip` already links, used directly to set
+# the encoder up for a voice note (no DTX) and to read its lookahead.
+opus = "0.4"
 nokhwa = { version = "0.10.11", features = ["input-native", "output-threaded"] }
 openh264 = "0.9.10"
 

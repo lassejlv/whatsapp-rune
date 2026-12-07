@@ -6,10 +6,12 @@ use std::sync::Arc;
 use whatsapp_rust::Jid;
 use whatsapp_rust::prelude::*;
 use whatsapp_rust::wacore::proto_helpers::build_quote_context;
+use whatsapp_rust::wacore::types::message::AddressingMode;
+use whatsapp_rust::wacore_binary::JidExt;
 use whatsapp_rust::waproto::protobuf::MessageField;
 use whatsapp_rust::waproto::whatsapp as wa;
 
-use crate::model::{Detail, Kind, Media, Message, Quote};
+use crate::model::{Detail, Kind, Media, Message, Quote, Update};
 
 use super::media::attach;
 use super::protocol::{contacts_message, gif_message, sticker_message, text_message};
@@ -74,13 +76,15 @@ async fn recover(client: &Client, to: &Jid, code_changed: bool, changed: &mut bo
 }
 
 /// Sends one message: its file first, if it has one. Gives the id WhatsApp knows it by, and
-/// where the file went.
+/// where the file went. What else the send taught (a poll's key) goes in `learned`, to follow
+/// the message's new id.
 pub(super) async fn deliver(
     client: &Arc<Client>,
     shared: &Shared,
     chat: &str,
     message: &Message,
     changed: &mut bool,
+    learned: &mut Vec<Update>,
 ) -> Option<(String, Option<Media>)> {
     let to = address(chat)?;
     let mut context = message
@@ -92,9 +96,30 @@ pub(super) async fn deliver(
         context.is_forwarded = Some(true);
         context.forwarding_score = Some(1);
     }
+    // Mentions go out as the chat addresses people, the text with them.
+    let respelled;
+    let message = if message.mentions.is_empty() {
+        message
+    } else {
+        let (text, jids) = mentioned(client, &to, &message.text, &message.mentions).await;
+        context
+            .get_or_insert_with(wa::ContextInfo::default)
+            .mentioned_jid = jids;
+        respelled = Message {
+            text,
+            ..message.clone()
+        };
+        &respelled
+    };
     let (wire, media) = match (message.kind, &message.media, message.detail.as_deref()) {
         // A poll is always a new one: it needs its own secret for the votes.
-        (Kind::Poll, _, Some(Detail::Poll { options, choose })) => {
+        (
+            Kind::Poll,
+            _,
+            Some(Detail::Poll {
+                options, choose, ..
+            }),
+        ) => {
             let polls = client.polls();
             let poll = || polls.create(to.clone(), &message.text, options, *choose);
             let created = match poll().await {
@@ -113,7 +138,9 @@ pub(super) async fn deliver(
                     return None;
                 }
             };
-            return Some((created.send_result().message_id.to_string(), None));
+            let id = created.send_result().message_id.to_string();
+            learned.push(super::polls::made(chat, &id, &created));
+            return Some((id, None));
         }
         (Kind::Sticker, Some(media), _) => (sticker_message(media, context)?, None),
         // A GIF picked from the chats goes out under the keys it has; a forwarded one, which
@@ -164,6 +191,72 @@ pub(super) async fn deliver(
         }
     };
     Some((sent.message_id.to_string(), media))
+}
+
+/// A message's mentions as the chat it goes to addresses people, and its text written to
+/// match: in a group that goes by hidden addresses (LIDs) each is "@" and the hidden number,
+/// as WhatsApp writes them there; elsewhere the phone number. The group's own list of who is
+/// who is asked first, then this device's. An address neither knows goes as it is.
+async fn mentioned(
+    client: &Client,
+    to: &Jid,
+    text: &str,
+    mentions: &[String],
+) -> (String, Vec<String>) {
+    let group = match to.is_group() {
+        true => client.groups().routing_info(to).await.ok(),
+        false => None,
+    };
+    let hidden = group
+        .as_ref()
+        .is_some_and(|g| g.addressing_mode == AddressingMode::Lid);
+    let mut text = text.to_owned();
+    let mut jids = Vec::new();
+    for mention in mentions {
+        let Ok(jid) = mention.parse::<Jid>() else {
+            continue;
+        };
+        let entry = || async { client.get_lid_pn_entry(&jid).await.ok().flatten() };
+        let wire = if hidden && jid.is_pn() {
+            match group
+                .as_ref()
+                .and_then(|g| g.lid_user_for_phone_user(&jid.user))
+            {
+                Some(lid) => Some(Jid::lid(lid.clone())),
+                None => entry().await.map(|e| Jid::lid(&*e.lid)),
+            }
+        } else if !hidden && jid.is_lid() {
+            match group
+                .as_ref()
+                .and_then(|g| g.phone_jid_for_lid_user(&jid.user))
+            {
+                Some(phone) => Some(phone.to_non_ad()),
+                None => entry().await.map(|e| Jid::pn(&*e.phone_number)),
+            }
+        } else {
+            None
+        };
+        let wire = wire.unwrap_or_else(|| jid.to_non_ad());
+        text = crate::mentions::respell(&text, &jid.user, &wire.user);
+        jids.push(wire.to_non_ad_string());
+    }
+    (text, jids)
+}
+
+/// The new text of an edit, with its mentions as the chat addresses people.
+pub(super) async fn edit_body(
+    client: &Client,
+    to: &Jid,
+    text: &str,
+    mentions: &[String],
+) -> wa::Message {
+    if mentions.is_empty() {
+        return text_message(text, None);
+    }
+    let (text, jids) = mentioned(client, to, text, mentions).await;
+    let mut context = wa::ContextInfo::default();
+    context.mentioned_jid = jids;
+    text_message(&text, Some(context))
 }
 
 /// What a reply carries about the message it answers.

@@ -138,6 +138,9 @@ pub struct Media {
     /// A video that plays as a GIF: silent, looping, on its own.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub gif: bool,
+    /// How loud a voice message is along its length: 64 points, 0 to 100, base64.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waveform: Option<String>,
 }
 
 impl Media {
@@ -199,6 +202,10 @@ pub struct Message {
     /// What a location, contact or poll holds beyond its one line of text.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<Box<Detail>>,
+    /// The people the text mentions, by address: the text has each as "@" and the address's
+    /// user part (see [`crate::mentions`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mentions: Vec<String>,
 }
 
 /// The parts of a location, a contact card or a poll that its text doesn't carry. The text
@@ -219,6 +226,12 @@ pub enum Detail {
         options: Vec<String>,
         /// How many options one person may pick.
         choose: u32,
+        /// Each person's latest answer (see [`crate::polls`]).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        votes: Vec<crate::polls::Vote>,
+        /// What its votes are sealed with; none for a poll that can't be voted in from here.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key: Option<crate::polls::PollKey>,
     },
     /// An info line: the person's security code changed (they reinstalled WhatsApp or
     /// moved to a new phone), and this device now trusts their new one.
@@ -323,6 +336,7 @@ impl Message {
             edited: false,
             forwarded: false,
             detail: Some(Box::new(Detail::SecurityCode)),
+            mentions: Vec::new(),
         }
     }
 
@@ -341,6 +355,9 @@ impl Quote {
 }
 
 /// A change to the chats. Everything here is logged and replayed at launch.
+// Most updates carry a message, and one is folded in as soon as it lands: boxing the message
+// would cost an allocation each for nothing.
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Update {
     /// The linked account.
@@ -457,6 +474,25 @@ pub enum Update {
         #[serde(default)]
         at: i64,
     },
+    /// Someone's answer to a poll, which replaces the one they gave before: the options they
+    /// picked, by place (none takes the answer back), and when, Unix milliseconds. `who` is
+    /// an address, or [`ME`].
+    Vote {
+        chat: ChatId,
+        id: String,
+        who: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        picked: Vec<u32>,
+        at: i64,
+    },
+    /// What a poll this device sent seals its votes with, once WhatsApp has it.
+    PollKey {
+        chat: ChatId,
+        id: String,
+        key: crate::polls::PollKey,
+    },
+    /// A status update was posted, deleted, viewed or fetched (see [`crate::status`]).
+    Story(crate::status::Change),
 }
 
 /// Where linking this device stands.
@@ -783,10 +819,16 @@ pub struct State {
     pub audio_listed: AudioListed,
     /// Favourite stickers and GIFs, latest first.
     pub favorites: Vec<Favorite>,
+    /// The voice message being recorded in the composer.
+    pub recording: Option<crate::voice::Recording>,
     /// The sticker and GIF picker above the composer, when it is open.
     pub picker: Option<Picker>,
     /// The preview of the draft's link, above the composer.
     pub link_preview: crate::links::Composing,
+    /// The list of people to mention above the composer, when "@" is typed in a group.
+    pub mentioning: crate::mentions::Suggesting,
+    /// The new-poll form, and votes waiting for their poll.
+    pub polls: crate::polls::Polls,
     /// GIFs playing in the open chat, by message id, the latest started last. A few at most.
     pub gifs: Vec<(String, rune::Player)>,
     /// Favourites whose file is on its way here, by identity.
@@ -795,6 +837,8 @@ pub struct State {
     pub settings: Settings,
     /// The Settings page covers the window.
     pub settings_open: bool,
+    /// Status updates from the last day, and the page and viewer that show them.
+    pub stories: crate::status::Stories,
     /// The log and settings file on disk, once they are open. Changes made only here (a
     /// nickname, a setting) are written through it.
     pub store: Option<Store>,
@@ -868,12 +912,16 @@ impl State {
             devices: None,
             audio_listed: AudioListed::default(),
             favorites: Vec::new(),
+            recording: None,
             picker: None,
             link_preview: Default::default(),
+            mentioning: Default::default(),
+            polls: Default::default(),
             gifs: Vec::new(),
             fetching_favorites: HashSet::new(),
             settings: Settings::default(),
             settings_open: false,
+            stories: crate::status::Stories::default(),
             store: None,
             menu: None,
             clock: Clock::system(),
@@ -914,6 +962,7 @@ impl State {
         for update in updates {
             self.fold(update);
         }
+        self.open_waiting_votes();
         self.sort();
         self.announce();
         self.sync_badge();
@@ -1015,7 +1064,7 @@ impl State {
     }
 
     /// The address everything about `id` is kept under.
-    fn canon(&self, id: String) -> String {
+    pub(crate) fn canon(&self, id: String) -> String {
         match self.aliases.get(&id) {
             Some(to) => to.clone(),
             None => id,
@@ -1029,6 +1078,9 @@ impl State {
         }
         for (who, _) in &mut message.reactions {
             *who = self.canon(std::mem::take(who));
+        }
+        for id in message.mentions.clone() {
+            crate::mentions::rename(&mut message, &id, &self.canon(id.clone()));
         }
         message
     }
@@ -1071,7 +1123,8 @@ impl State {
                     && !self.focused
                     && message.ts >= now - RECENT
                     && self.settings.notifications)
-                    .then(|| (message.sender.clone(), message.preview()));
+                    .then(|| (message.sender.clone(), self.preview_of(&message)));
+                let mentioned = self.mentions_me(&message);
                 let unarchiving = self.unarchiving;
                 let c = self.chat(&chat);
                 if c.insert(message) && incoming {
@@ -1090,7 +1143,9 @@ impl State {
                     } else {
                         c.unread += 1;
                     }
-                    if let Some((sender, words)) = note.filter(|_| loud) {
+                    // A mention of this account is told about in a muted chat too.
+                    let told = crate::mentions::notifies(!loud, mentioned);
+                    if let Some((sender, words)) = note.filter(|_| told) {
                         self.note(&chat, sender, words);
                     }
                 }
@@ -1324,6 +1379,15 @@ impl State {
                     .avatar(&id, file.as_ref().map(|f| self.avatar_dir.join(f)));
                 self.avatars.insert(id, Avatar { file, pic, at });
             }
+            Update::Vote {
+                chat,
+                id,
+                who,
+                picked,
+                at,
+            } => self.fold_vote(chat, id, who, picked, at),
+            Update::PollKey { chat, id, key } => self.fold_poll_key(chat, id, key),
+            Update::Story(change) => self.fold_story(change),
         }
     }
 
@@ -1463,11 +1527,14 @@ impl State {
                         changed = true;
                     }
                 }
+                changed |= crate::mentions::rename(message, &from, &to);
+                changed |= crate::polls::rename_voter(message, &from, &to);
             }
             if changed {
                 chat.revision += 1;
             }
         }
+        self.alias_stories(&from, &to);
         // An address that pointed at `from` points at `to` now.
         for target in self.aliases.values_mut() {
             if *target == from {
@@ -1648,6 +1715,8 @@ impl State {
             return;
         }
         self.cancel_edit();
+        // A recording belongs to the chat it was started in: leaving it lets it go.
+        self.recording = None;
         let draft = self.draft.text.clone();
         if let Some(previous) = self.selected.take().and_then(|p| self.chats.get_mut(&p)) {
             previous.draft = draft;
@@ -1858,7 +1927,7 @@ impl State {
             self.save_edit();
             return;
         }
-        let text = self.draft.text.trim().to_owned();
+        let (text, mentions) = self.draft_to_send();
         if text.is_empty() && self.staged.is_empty() {
             return;
         }
@@ -1913,6 +1982,10 @@ impl State {
                 detail: preview,
                 ..Message::default()
             });
+        }
+        // The mentions go with whichever message carries the text.
+        if let Some(m) = outgoing.iter_mut().find(|m| !m.text.is_empty()) {
+            m.mentions = mentions;
         }
         self.draft.clear();
         for message in outgoing {
@@ -2068,7 +2141,13 @@ impl State {
             }),
             (_, None) => return,
         };
-        let (kind, text, detail) = (m.kind, m.text.clone(), m.detail.clone());
+        // Passed on, a mention is the name it read as: WhatsApp drops the mentions. A poll goes
+        // without its votes.
+        let (kind, text, detail) = (
+            m.kind,
+            self.named(m).0,
+            m.detail.as_deref().map(Detail::copied),
+        );
         let ts = self
             .clock
             .now
@@ -2105,11 +2184,11 @@ impl State {
         if !self.can_edit(m) {
             return;
         }
-        let text = m.text.clone();
+        let draft = self.draft_of(m);
         self.cancel_edit();
         self.replying = None;
         let saved = self.draft.text.clone();
-        self.draft = TextEdit::new(text);
+        self.draft = draft;
         self.draft.focused = true;
         self.editing = Some(Editing {
             id: id.to_owned(),
@@ -2130,7 +2209,7 @@ impl State {
         let Some(editing) = self.editing.as_ref() else {
             return;
         };
-        let text = self.draft.text.trim().to_owned();
+        let (text, mentions) = self.draft_to_send();
         let id = editing.id.clone();
         let chat = self.selected.clone();
         let changed = chat
@@ -2149,7 +2228,12 @@ impl State {
             from_me: Some(true),
             sender: None,
         });
-        self.send(Command::Edit { chat, id, text });
+        self.send(Command::Edit {
+            chat,
+            id,
+            text,
+            mentions,
+        });
     }
 
     /// Deletes a message this account sent, for everyone in the open chat.
@@ -2382,7 +2466,11 @@ impl State {
             let senders = chat.messages.iter().flat_map(|m| {
                 let quoted = m.quote.as_ref().and_then(|q| q.sender.as_ref());
                 let reacted = m.reactions.iter().map(|(who, _)| who);
-                m.sender.iter().chain(quoted).chain(reacted)
+                m.sender
+                    .iter()
+                    .chain(quoted)
+                    .chain(reacted)
+                    .chain(&m.mentions)
             });
             for id in std::iter::once(&chat.id).chain(senders) {
                 if is_hidden(id) && !hidden.contains(id) {
@@ -2597,6 +2685,7 @@ impl State {
         if self.unarchiving {
             out.push(Update::Unarchiving { on: true });
         }
+        out.extend(self.story_snapshot());
         for chat in self.chats.values() {
             out.push(Update::History {
                 chat: chat.id.clone(),
@@ -2724,14 +2813,18 @@ impl State {
         self.avatars.clear();
         self.custom.clear();
         self.call = None;
+        self.recording = None;
         self.favorites.clear();
         self.fetching_favorites.clear();
         self.picker = None;
+        self.polls = Default::default();
         self.gifs.clear();
         self.profile.set_open(false);
         self.profile_of = None;
         self.nickname = TextEdit::new("");
         self.settings_open = false;
+        self.close_status();
+        self.stories = crate::status::Stories::default();
         self.pictures.clear();
         self.fetching.clear();
         self.gone.clear();
